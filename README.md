@@ -31,8 +31,10 @@ out to the `ziti-edge-tunnel` binary that you install separately.
   no password is ever typed into this app's own UI).
 - External/OIDC identity login (`ziti-edge-tunnel ext-jwt-login`) via a
   button, for identities that require an external JWT signer.
-- Tray icon showing connected/disconnected state, a popover window with the
-  identity list, and a Logs view that tails the tunnel's stdout/stderr.
+- Tray icon showing connected/disconnected state, plus a third amber
+  "status unknown" state shown when an identity's running status couldn't
+  be determined (e.g. its pidfile couldn't be read), a popover window with
+  the identity list, and a Logs view that tails the tunnel's stdout/stderr.
 - Remove/forget an identity (deletes its local `identity.json`; does not
   call any Ziti API to unenroll).
 

@@ -9,6 +9,11 @@ const ZITI_BIN_NAME = 'ziti-edge-tunnel';
 const SUDO_OPTS = { name: 'Crossian Zero Trust Client' };
 const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
+// Shared by waitForTunnelUp and the post-disconnect recheck loop so their
+// polling timing can't silently drift apart from each other in a future edit.
+const TUNNEL_POLL_TIMEOUT_MS = 3000;
+const TUNNEL_POLL_INTERVAL_MS = 300;
+
 // Absolute path to the ziti-edge-tunnel binary, resolved once at startup
 // (see resolveZitiBin). GUI-launched apps on macOS get a minimal PATH, so
 // we never rely on a bare binary name in any subprocess/elevated call.
@@ -430,7 +435,7 @@ async function isIdentityAlreadyRunning(name) {
 // Connect-verification and Disconnect both rely on the pidfile written at
 // Connect time (see connectIdentity) as the one mechanism to find the
 // right process, rather than a broad `pkill -f` pattern match.
-async function waitForTunnelUp(name, timeoutMs = 3000, intervalMs = 300) {
+async function waitForTunnelUp(name, timeoutMs = TUNNEL_POLL_TIMEOUT_MS, intervalMs = TUNNEL_POLL_INTERVAL_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() <= deadline) {
     const pid = readPidFile(name);
@@ -1135,12 +1140,11 @@ async function handleQuitRequestInner() {
     // shells out to delete routes -- so there's a real window right after
     // the kill signal is delivered where the process is still alive (and
     // still pgrep-matchable) even though the kill genuinely worked. Poll
-    // repeatedly, same interval/timeout as waitForTunnelUp's polling, until
-    // the state comes back clean or the timeout is reached, then build
-    // stillBad from whatever the final poll shows.
-    const RECHECK_TIMEOUT_MS = 3000;
-    const RECHECK_INTERVAL_MS = 300;
-    const recheckDeadline = Date.now() + RECHECK_TIMEOUT_MS;
+    // repeatedly, using the same shared poll timing as waitForTunnelUp
+    // (TUNNEL_POLL_TIMEOUT_MS/TUNNEL_POLL_INTERVAL_MS), until the state
+    // comes back clean or the timeout is reached, then build stillBad from
+    // whatever the final poll shows.
+    const recheckDeadline = Date.now() + TUNNEL_POLL_TIMEOUT_MS;
     let recheck = null;
     for (;;) {
       try {
@@ -1152,12 +1156,16 @@ async function handleQuitRequestInner() {
       if (clean || Date.now() >= recheckDeadline) {
         break;
       }
-      await sleep(RECHECK_INTERVAL_MS);
+      await sleep(TUNNEL_POLL_INTERVAL_MS);
     }
     // Build stillBad keyed by identity name so an identity that is both
     // still-running (from the re-check) and failed-to-disconnect (from
     // failedDisconnects) gets a single merged line instead of two
     // confusing, redundant entries for the same identity.
+    // Symbol key for the "could not re-check at all" case so it can never
+    // collide with a real identity name, even one literally named "__all__"
+    // (which NAME_RE would accept as valid).
+    const RECHECK_ALL_FAILED = Symbol('recheck-all-failed');
     const stillBadByName = new Map();
     const addStillBad = (name, displayName, reason) => {
       if (!stillBadByName.has(name)) {
@@ -1174,7 +1182,7 @@ async function handleQuitRequestInner() {
         }
       }
     } else {
-      addStillBad('__all__', 'all identities', 'could not re-check status after disconnecting');
+      addStillBad(RECHECK_ALL_FAILED, 'all identities', 'could not re-check status after disconnecting');
     }
     for (const { identity, error } of failedDisconnects) {
       addStillBad(identity.name, identity.displayName, `disconnect attempt failed: ${error.message}`);
@@ -1216,8 +1224,8 @@ app.on('before-quit', (event) => {
     return;
   }
   event.preventDefault();
-  // Defense-in-depth on top of handleQuitRequest's own internal try/catch
-  // around its listIdentities call: some OTHER unexpected error inside it
+  // Defense-in-depth on top of handleQuitRequestInner's own internal
+  // try/catch around its listIdentities call: some OTHER unexpected error inside it
   // could still reject the outer async function, which would otherwise
   // become an unhandled rejection here.
   handleQuitRequest().catch((e) => console.error('handleQuitRequest failed:', e));
