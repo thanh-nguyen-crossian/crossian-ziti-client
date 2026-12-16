@@ -342,7 +342,20 @@ function readPidFile(name) {
   try {
     raw = fs.readFileSync(pf, 'utf8').trim();
   } catch (e) {
-    return null;
+    // Only treat errors that genuinely mean "no pidfile exists" as the
+    // null/"not running" sentinel (ENOENT: removed between the existsSync
+    // check above and this read; ENOTDIR: a path component is no longer a
+    // directory). Anything else -- most importantly EACCES/EPERM, which a
+    // root-created, unreadable pidfile (e.g. on a CIS-hardened host with a
+    // restrictive inherited umask) would throw -- must NOT be swallowed
+    // into "not running": the tunnel could actually be up, and silently
+    // reporting null here would make waitForTunnelUp claim it failed to
+    // start, and would make disconnectIdentity resolve as a successful
+    // disconnect without ever killing the still-running root process.
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') {
+      return null;
+    }
+    throw e;
   }
   if (!/^[0-9]+$/.test(raw)) {
     return null;
@@ -566,11 +579,29 @@ function connectIdentity(name) {
         // - Pidfile: the slot is claimed with `set -C; exec 3> ...`
         //   (noclobber), which refuses an existing symlink to an existing
         //   regular file, and refuses a dangling symlink (EEXIST in both
-        //   cases), so most hijack attempts fail before any file is opened
-        //   or created at all. It does not refuse an existing symlink to a
-        //   non-regular target (e.g. a device or FIFO), which would still
-        //   open as root; the `[ -f ... ]` and ownership checks below catch
-        //   that case before the pid is ever written.
+        //   cases), so a hijack of the pidfile's own final path component
+        //   fails before any file is opened or created at all. It does not
+        //   refuse an existing symlink to a non-regular target (e.g. a
+        //   device or FIFO), which would still open as root; the
+        //   `[ -f ... ]` and ownership checks below catch that case before
+        //   the pid is ever written. Neither this `[ -L ]` precheck nor
+        //   noclobber examines ANCESTOR directories: since the same
+        //   unprivileged user owns CONFIG_DIR (the parent of the `logs/`
+        //   directory holding this pidfile), that user could swap the
+        //   `logs/` directory itself for a symlink to an arbitrary
+        //   directory between the log fd being opened and this pidfile
+        //   claim, causing root to create a fresh `<attacker-chosen-dir>/
+        //   <name>.pid` there -- which would pass the ownership check below,
+        //   since root genuinely created it. This is a real, unguarded gap,
+        //   but low severity and narrow in practice: the resulting filename
+        //   is still constrained to NAME_RE + `.pid`, and its content is
+        //   just a decimal pid integer, not attacker-controlled data. A
+        //   deeper fix would have root `echo $!` to stdout instead of
+        //   writing a root-created pidfile directly, with the unprivileged
+        //   caller capturing that output and writing the pidfile itself
+        //   (also avoiding the root-vs-user ownership/umask distinction
+        //   entirely, since the pidfile would then always be user-owned);
+        //   left for a future round.
         // Either way, before the tunnel process is ever started, each
         // resulting open file is verified via its `/dev/fd/N` alias to be
         // (a) a regular file and (b) owned by the expected uid with
@@ -653,7 +684,18 @@ function connectIdentity(name) {
         // stdout/stderr. The pid is written via `echo $! >&3`. This avoids
         // starting an orphaned, untracked root tunnel process before
         // discovering the pidfile write would have failed.
-        const cmd = `${guardLog}${guardPidFile}${openAndVerifyLogFd}${claimAndVerifyPidFd}${shQuote(realBinPath)} run -P ${shQuote(name)} -i ${shQuote(idPath)} 1>&4 2>&4 3>&- 4>&- & echo ${pidVar} >&3; exec 3>&-; exec 4>&-`;
+        //
+        // `umask 022` is set as the very first thing this elevated command
+        // does, before any file is opened or created (before even the log
+        // fd check), so the pidfile and log end up with predictable,
+        // world-readable permissions regardless of whatever (possibly
+        // restrictive, e.g. 077/027 on a CIS-hardened host) umask the
+        // sudo-prompt/pkexec process happened to inherit from its
+        // environment. Without this, a hardened umask would make the
+        // root-created pidfile unreadable (EACCES) by this unprivileged
+        // app, which readPidFile (see above) now surfaces as a real error
+        // instead of silently misreporting it as "not running".
+        const cmd = `umask 022; ${guardLog}${guardPidFile}${openAndVerifyLogFd}${claimAndVerifyPidFd}${shQuote(realBinPath)} run -P ${shQuote(name)} -i ${shQuote(idPath)} 1>&4 2>&4 3>&- 4>&- & echo ${pidVar} >&3; exec 3>&-; exec 4>&-`;
         sudo.exec(cmd, SUDO_OPTS, async (error, stdout, stderr) => {
           if (error) {
             reject(new Error(stderr ? stderr.toString() : error.message));
