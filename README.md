@@ -55,8 +55,13 @@ out to the `ziti-edge-tunnel` binary that you install separately.
     user, not root, and this app later runs the binary as root after a
     password prompt — a user-writable install directory would let any
     same-user process swap the binary for malware and get root on the next
-    Connect, so this app refuses to elevate against a non-root-owned binary
-    or parent directory.
+    Connect, so this app refuses to elevate if the binary, or any ancestor
+    directory walking up from it to (but not including) the filesystem
+    root, isn't owned by root and free of group/other write access.
+    If `/usr/local/bin` on your Mac is itself not owned by root (some older
+    Intel Homebrew installs set it to your user), either
+    `sudo chown root:wheel /usr/local/bin` first, or install to a different
+    root-owned directory.
     (The `openziti/ziti/ziti-edge-tunnel` Homebrew tap referenced by older
     docs, github.com/openziti/homebrew-ziti, no longer exists/404s — do not
     use it.)
@@ -66,8 +71,9 @@ out to the `ziti-edge-tunnel` binary that you install separately.
     atomically: `sudo mkdir -p /usr/local/bin && sudo install -o root -g root -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel`
     — the same root-owned install directory requirement as above applies.
     Do not use `mv` + `chmod`: `mv` preserves the original (unprivileged)
-    owner even when run as root. Linux has no `wheel` group by default, so
-    use `root` for the group. The `ziti-edge-tunnel`
+    owner even when run as root. The `wheel` group isn't guaranteed to
+    exist on every Linux distribution, but `root` always does, so use
+    `root` for the group. The `ziti-edge-tunnel`
     AUR package is a secondary/community option only — last checked it was
     at 1.18.2-1, older than v1.22.1, so prefer the release zip.
 - If the binary is missing, the app detects this at startup and shows the

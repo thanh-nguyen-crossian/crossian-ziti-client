@@ -161,14 +161,25 @@ async function checkBinaryAvailable() {
   return { available: true, path: ZITI_BIN_PATH };
 }
 
-// Before elevating to run the resolved binary as root, verify that neither
-// the binary nor its parent directory is writable by anyone other than
-// root. If either is, a same-user process could swap the binary for
-// malware and get root on the next Connect/Ext JWT Login, so we refuse to
-// elevate rather than silently trusting a user-writable install path.
+// Before elevating to run the resolved binary as root, verify that the
+// binary and every ancestor directory walking up from it, to (but not
+// including) the filesystem root, is owned by root and not writable by
+// anyone else. If any of them isn't, a same-user process could swap the
+// binary (or something earlier in its path) for malware and get root on
+// the next Connect/Ext JWT Login, so we refuse to elevate rather than
+// silently trusting a user-writable install path.
+//
+// Returns the resolved real path that was actually verified. Callers MUST
+// execute that returned path, not whatever path was originally passed in:
+// resolving a symlink here and then still executing the original
+// unresolved path would be a TOCTOU gap — same-user malware could repoint
+// the symlink to something else (any root-owned file, or its own payload)
+// in the window between this check passing and the elevated command
+// actually running (which can take several seconds, while the user answers
+// the password prompt).
 function verifyBinaryIsRootOwned(binPath) {
   // Resolve any symlink to its real target first (rather than letting the
-  // later statSync calls follow symlinks implicitly), then check ownership
+  // later lstatSync calls follow symlinks implicitly), then check ownership
   // of that real file and walk up every ancestor directory to (but not
   // including) `/` itself: a non-root-owned or group/world-writable
   // ancestor anywhere in the chain would let an unprivileged user replace
@@ -186,9 +197,11 @@ function verifyBinaryIsRootOwned(binPath) {
     dir = path.dirname(dir);
   }
   for (const p of toCheck) {
+    // lstat, not stat, so each entry in the already-resolved chain is
+    // checked as-is rather than having any symlink in it followed again.
     let stat;
     try {
-      stat = fs.statSync(p);
+      stat = fs.lstatSync(p);
     } catch (e) {
       throw new Error(`Cannot verify ownership of ${p}: ${e.message}`);
     }
@@ -207,6 +220,21 @@ function verifyBinaryIsRootOwned(binPath) {
       );
     }
   }
+  return realBinPath;
+}
+
+// Best-effort symlink resolution for process-identification purposes only
+// (never for the elevation ownership check above, which must throw on
+// failure rather than silently fall back). Used so isRunning's pgrep
+// pattern matches the real path that connectIdentity/extJwtLogin actually
+// execute as root, instead of a possibly-symlinked original path that would
+// never appear in the running process's command line.
+function tryResolveRealPath(binPath) {
+  try {
+    return fs.realpathSync(binPath);
+  } catch (e) {
+    return binPath;
+  }
 }
 
 function installInstructions() {
@@ -223,7 +251,7 @@ function installInstructions() {
     message: 'ziti-edge-tunnel was not found on this system.',
     steps: [
       'Download the matching release zip from https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1',
-      'Unzip it, then run: sudo mkdir -p /usr/local/bin && sudo install -o root -g root -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel. Do not use mv + chmod: mv preserves the original (unprivileged) owner even when run as root. Linux has no wheel group by default, so use root for the group.',
+      'Unzip it, then run: sudo mkdir -p /usr/local/bin && sudo install -o root -g root -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel. Do not use mv + chmod: mv preserves the original (unprivileged) owner even when run as root. The `wheel` group isn\'t guaranteed to exist on every Linux distribution, but `root` always does, so use root for the group.',
       'The AUR ziti-edge-tunnel package is a secondary option only; last checked it was 1.18.2-1, older than v1.22.1'
     ]
   };
@@ -238,7 +266,11 @@ function isRunning(name) {
       resolve(false);
       return;
     }
-    const bin = ZITI_BIN_PATH || ZITI_BIN_NAME;
+    // Resolved to the same real path that connectIdentity/extJwtLogin
+    // actually execute as root (see verifyBinaryIsRootOwned), so the
+    // pattern below matches the binary name that really shows up in the
+    // running process's command line, not a possibly-symlinked original.
+    const bin = ZITI_BIN_PATH ? tryResolveRealPath(ZITI_BIN_PATH) : ZITI_BIN_NAME;
     // pgrep -f matches its pattern (an ERE) anywhere in the full command
     // line, so a bare "-i <idPath>" pattern would also match a longer path
     // that merely starts with idPath (e.g. identity "a.json" matching a
@@ -398,7 +430,25 @@ function connectIdentity(name) {
           reject(new Error('ziti-edge-tunnel binary not found.'));
           return;
         }
-        verifyBinaryIsRootOwned(ZITI_BIN_PATH);
+        // Reject outright if this identity's tunnel is already running:
+        // proceeding here would unlink the live tunnel's pidfile (orphaning
+        // it) and then start a second `run -P <same name>`, which deletes
+        // and re-binds the same named IPC socket out from under the first,
+        // still-running instance. This can happen if the UI's view of
+        // "not connected" is stale relative to the actual process state.
+        if (await isRunning(name)) {
+          reject(new Error(`${name} is already connected. Disconnect it before connecting again.`));
+          return;
+        }
+        // verifyBinaryIsRootOwned returns the resolved REAL path it walked
+        // and verified. We execute that exact path below, not the original
+        // (possibly symlinked) ZITI_BIN_PATH: resolving a symlink only to
+        // then execute the unresolved original path would reopen the TOCTOU
+        // gap this check exists to close (same-user malware could repoint
+        // the symlink in the several-second window while the user answers
+        // the password prompt, and the unresolved path would then execute
+        // whatever the symlink now points at instead of what was verified).
+        const realBinPath = verifyBinaryIsRootOwned(ZITI_BIN_PATH);
         const idPath = identityPath(name);
         const log = logPath(name);
         const pidFile = pidFilePath(name);
@@ -411,25 +461,45 @@ function connectIdentity(name) {
         // symlink planted in the user-writable logs directory between this
         // recreate and root's write would still be followed. The `[ -L ]`
         // guard below narrows that gap further but does not close it either.
-        if (fs.existsSync(log)) {
+        // `fs.unlinkSync` (rather than an `existsSync` precheck) is used so
+        // a dangling symlink sitting at this path is also removed: a
+        // dangling symlink doesn't satisfy `existsSync`, so gating the
+        // unlink on `existsSync` would leave it in place, and the root-side
+        // `[ -L ]` guard below would then permanently block every
+        // subsequent Connect for this identity.
+        try {
           fs.unlinkSync(log);
+        } catch (e) {
+          if (e.code !== 'ENOENT') {
+            throw e;
+          }
         }
         fs.closeSync(fs.openSync(log, 'a', 0o600));
-        if (fs.existsSync(pidFile)) {
+        try {
           fs.unlinkSync(pidFile);
+        } catch (e) {
+          if (e.code !== 'ENOENT') {
+            throw e;
+          }
         }
         // Guard, as root, against the log path or pidfile path having been
         // swapped for a symlink since we touched them above as the
         // unprivileged user: refuse to follow a symlink for either. For the
-        // pidfile, `set -C` (noclobber) is added immediately before its `>`
-        // write below: bash's noclobber refuses to open a target that's a
+        // pidfile, `set -C` (noclobber) plus `exec 3> ... || exit 1` below
+        // atomically claims the pidfile slot (refusing a target that's a
         // symlink-to-nonexistent, or a symlink/regular-file that already
-        // exists, for `>` redirection specifically, which narrows that
-        // window further on top of the `[ -L ]` precheck. The log file is
-        // opened with `>>` (append), which noclobber does NOT guard, so the
-        // unlink-and-recreate above plus the `[ -L ]` precheck are the only
-        // mitigations for it; this remains a best-effort reduction of the
-        // TOCTOU window, not a closed one.
+        // exists, for `>` redirection specifically) and bails out, before
+        // the tunnel process is ever started, if that claim fails — see the
+        // ordering note below. This narrows that window further on top of
+        // the `[ -L ]` precheck. The log file is opened with `>>` (append),
+        // which noclobber does NOT guard, and noclobber itself only refuses
+        // a symlink-to-nonexistent or symlink-to-existing-REGULAR-file: it
+        // does NOT stop a write through a symlink pointed at an existing
+        // non-regular target (e.g. a FIFO, or — as root — a device node
+        // like `/dev/rdiskN`), so the unlink-and-recreate above plus the
+        // `[ -L ]` precheck remain the only mitigations for the log file;
+        // this is a best-effort reduction of the TOCTOU window for both
+        // files, not a closed one.
         const guardLog = `[ -L ${shQuote(log)} ] && exit 1; `;
         const guardPidFile = `[ -L ${shQuote(pidFile)} ] && exit 1; `;
         // sudo-prompt's Linux path wraps our command string inside a
@@ -449,7 +519,18 @@ function connectIdentity(name) {
         // comment above extJwtLogin for why this matters). -i <idPath> is
         // kept as-is (not reordered/removed): isRunning/pidLooksLikeOurTunnel
         // match on `-i <idPath>` in the process command line.
-        const cmd = `${guardLog}${guardPidFile}${shQuote(ZITI_BIN_PATH)} run -P ${shQuote(name)} -i ${shQuote(idPath)} >> ${shQuote(log)} 2>&1 & set -C; echo ${pidVar} > ${shQuote(pidFile)}`;
+        //
+        // Ordering: the pidfile slot is claimed FIRST, via `set -C; exec 3>
+        // <pidfile> || exit 1`, which atomically opens (and noclobber-
+        // guards) the pidfile on fd 3 and bails out immediately — before the
+        // tunnel process is ever started — if that claim fails (e.g. a
+        // regular file unexpectedly already exists there). Only after the
+        // claim succeeds is the tunnel launched in the background, with fd 3
+        // closed for that child (`3>&-`) so it doesn't inherit the open
+        // pidfile descriptor, and its pid written via `echo $! >&3`. This
+        // avoids starting an orphaned, untracked root tunnel process before
+        // discovering the pidfile write would have failed.
+        const cmd = `${guardLog}${guardPidFile}set -C; exec 3> ${shQuote(pidFile)} || exit 1; ${shQuote(realBinPath)} run -P ${shQuote(name)} -i ${shQuote(idPath)} >> ${shQuote(log)} 2>&1 3>&- & echo ${pidVar} >&3; exec 3>&-`;
         sudo.exec(cmd, SUDO_OPTS, async (error, stdout, stderr) => {
           if (error) {
             reject(new Error(stderr ? stderr.toString() : error.message));
@@ -523,14 +604,20 @@ function extJwtLogin(name) {
       reject(new Error('ziti-edge-tunnel binary not found.'));
       return;
     }
+    // See the matching comment in connectIdentity: the returned realBinPath
+    // (not the original ZITI_BIN_PATH) MUST be the path actually executed
+    // below, or the ownership check above is defeated by the same TOCTOU
+    // gap (a symlink repointed between the check and the password prompt
+    // being answered).
+    let realBinPath;
     try {
-      verifyBinaryIsRootOwned(ZITI_BIN_PATH);
+      realBinPath = verifyBinaryIsRootOwned(ZITI_BIN_PATH);
     } catch (err) {
       reject(err);
       return;
     }
     const idPath = identityPath(name);
-    const cmd = `${shQuote(ZITI_BIN_PATH)} ext-jwt-login -P ${shQuote(name)} -i ${shQuote(idPath)}`;
+    const cmd = `${shQuote(realBinPath)} ext-jwt-login -P ${shQuote(name)} -i ${shQuote(idPath)}`;
     sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
       if (error) {
         reject(new Error(stderr ? stderr.toString() : error.message));
