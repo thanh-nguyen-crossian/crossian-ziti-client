@@ -96,6 +96,10 @@ nav {
   color: #999;
 }
 
+.status-error {
+  color: #e04444;
+}
+
 .identity-actions {
   display: flex;
   gap: 6px;

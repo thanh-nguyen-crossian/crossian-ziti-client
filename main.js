@@ -459,8 +459,18 @@ async function listIdentities() {
     } catch (e) {
       // ignore unreadable identity.json contents, fall back to filename
     }
-    const running = await isIdentityAlreadyRunning(name);
-    result.push({ name, displayName, running, path: identityPath(name) });
+    let running = false;
+    let status = 'ok';
+    try {
+      running = await isIdentityAlreadyRunning(name);
+    } catch (e) {
+      // A single identity's unreadable pidfile (e.g. EACCES, per
+      // readPidFile's narrowed catch) must not abort the whole list and
+      // hide every OTHER identity: represent just this one as errored so
+      // the UI can show it, and keep listing the rest.
+      status = 'error';
+    }
+    result.push({ name, displayName, running, status, path: identityPath(name) });
   }
   return result;
 }
@@ -589,19 +599,23 @@ function connectIdentity(name) {
         //   unprivileged user owns CONFIG_DIR (the parent of the `logs/`
         //   directory holding this pidfile), that user could swap the
         //   `logs/` directory itself for a symlink to an arbitrary
-        //   directory between the log fd being opened and this pidfile
-        //   claim, causing root to create a fresh `<attacker-chosen-dir>/
-        //   <name>.pid` there -- which would pass the ownership check below,
-        //   since root genuinely created it. This is a real, unguarded gap,
-        //   but low severity and narrow in practice: the resulting filename
-        //   is still constrained to NAME_RE + `.pid`, and its content is
-        //   just a decimal pid integer, not attacker-controlled data. A
-        //   deeper fix would have root `echo $!` to stdout instead of
-        //   writing a root-created pidfile directly, with the unprivileged
-        //   caller capturing that output and writing the pidfile itself
-        //   (also avoiding the root-vs-user ownership/umask distinction
-        //   entirely, since the pidfile would then always be user-owned);
-        //   left for a future round.
+        //   directory at any point before the pidfile open step -- including
+        //   entirely before this elevated script even starts (e.g.
+        //   pre-creating a user-owned, single-hardlink
+        //   `<swapped-dir>/<name>.log` ahead of time so the log-fd ownership
+        //   check passes normally, leaving only `<swapped-dir>/<name>.pid`
+        //   for root to create afterward) -- causing root to create a fresh
+        //   `<attacker-chosen-dir>/<name>.pid` there, which would pass the
+        //   ownership check below, since root genuinely created it. This is
+        //   a real, unguarded gap, but low severity and narrow in practice:
+        //   the resulting filename is still constrained to NAME_RE + `.pid`,
+        //   and its content is just a decimal pid integer, not
+        //   attacker-controlled data. A deeper fix would have root `echo $!`
+        //   to stdout instead of writing a root-created pidfile directly,
+        //   with the unprivileged caller capturing that output and writing
+        //   the pidfile itself (also avoiding the root-vs-user
+        //   ownership/umask distinction entirely, since the pidfile would
+        //   then always be user-owned); not implemented.
         // Either way, before the tunnel process is ever started, each
         // resulting open file is verified via its `/dev/fd/N` alias to be
         // (a) a regular file and (b) owned by the expected uid with
@@ -687,26 +701,47 @@ function connectIdentity(name) {
         //
         // `umask 022` is set as the very first thing this elevated command
         // does, before any file is opened or created (before even the log
-        // fd check), so the pidfile and log end up with predictable,
-        // world-readable permissions regardless of whatever (possibly
-        // restrictive, e.g. 077/027 on a CIS-hardened host) umask the
-        // sudo-prompt/pkexec process happened to inherit from its
-        // environment. Without this, a hardened umask would make the
-        // root-created pidfile unreadable (EACCES) by this unprivileged
-        // app, which readPidFile (see above) now surfaces as a real error
-        // instead of silently misreporting it as "not running".
+        // fd check), so the freshly-created pidfile ends up with a
+        // predictable, world-readable permission regardless of whatever
+        // (possibly restrictive, e.g. 077/027 on a CIS-hardened host) umask
+        // the sudo-prompt/pkexec process happened to inherit from its
+        // environment. This only affects the pidfile: the log file is
+        // pre-created by the unprivileged user above at a fixed mode (0600),
+        // and root's `exec 4>> ...` on that already-existing file does not
+        // change its mode, so the log keeps whatever permission it was
+        // created with regardless of this umask. Without the pidfile side
+        // of this, a hardened umask would make the root-created pidfile
+        // unreadable (EACCES) by this unprivileged app, which readPidFile
+        // (see above) now surfaces as a real error instead of silently
+        // misreporting it as "not running". Accepted tradeoff: this umask
+        // is inherited by the backgrounded root tunnel process itself for
+        // the rest of its own lifetime, which could loosen permissions on
+        // any files it creates elsewhere (e.g. under /tmp/.ziti or similar
+        // paths outside the already-0700 CONFIG_DIR) on a host that was
+        // otherwise deliberately hardened with a stricter umask.
         const cmd = `umask 022; ${guardLog}${guardPidFile}${openAndVerifyLogFd}${claimAndVerifyPidFd}${shQuote(realBinPath)} run -P ${shQuote(name)} -i ${shQuote(idPath)} 1>&4 2>&4 3>&- 4>&- & echo ${pidVar} >&3; exec 3>&-; exec 4>&-`;
         sudo.exec(cmd, SUDO_OPTS, async (error, stdout, stderr) => {
-          if (error) {
-            reject(new Error(stderr ? stderr.toString() : error.message));
-            return;
-          }
-          const up = await waitForTunnelUp(name);
-          if (up) {
-            resolve();
-          } else {
-            const tail = readLogTail(name, 50);
-            reject(new Error(`Tunnel did not start.\n${tail}`));
+          // This callback runs after the surrounding try/catch above has
+          // already returned, so nothing out here catches a throw from its
+          // own body (e.g. a rethrown EACCES from readPidFile inside
+          // waitForTunnelUp) -- that would otherwise become an unhandled
+          // promise rejection AND leave this connectIdentity promise
+          // settled neither way, hanging forever with no visible error.
+          // Wrap the whole body and always settle via reject/resolve.
+          try {
+            if (error) {
+              reject(new Error(stderr ? stderr.toString() : error.message));
+              return;
+            }
+            const up = await waitForTunnelUp(name);
+            if (up) {
+              resolve();
+            } else {
+              const tail = readLogTail(name, 50);
+              reject(new Error(`Tunnel did not start.\n${tail}`));
+            }
+          } catch (err) {
+            reject(err);
           }
         });
       } catch (err) {
@@ -900,10 +935,16 @@ function trayIconFor(connected) {
 
 async function refreshTray() {
   if (!tray) return;
-  const identities = await listIdentities();
-  const anyConnected = identities.some((i) => i.running);
-  tray.setImage(trayIconFor(anyConnected));
-  tray.setToolTip(anyConnected ? 'Crossian Zero Trust Client - Connected' : 'Crossian Zero Trust Client - Disconnected');
+  try {
+    const identities = await listIdentities();
+    const anyConnected = identities.some((i) => i.running);
+    tray.setImage(trayIconFor(anyConnected));
+    tray.setToolTip(anyConnected ? 'Crossian Zero Trust Client - Connected' : 'Crossian Zero Trust Client - Disconnected');
+  } catch (e) {
+    // Leave the tray icon/tooltip as they were rather than crashing this
+    // background poll (bare call and the setInterval below) on a listing
+    // failure.
+  }
 }
 
 function createWindow() {
@@ -952,7 +993,29 @@ function createTray() {
 // path change is still found, not just via a live pgrep match) and offer to
 // disconnect them first.
 async function handleQuitRequest() {
-  const identities = await listIdentities();
+  let identities;
+  try {
+    identities = await listIdentities();
+  } catch (e) {
+    // If identity status can't be determined at all, the user must still
+    // have a way to quit: offer to quit anyway rather than silently doing
+    // nothing (event.preventDefault() already ran in the before-quit
+    // handler, so leaving this unhandled would make the app unquittable
+    // from the tray with no visible error).
+    const choice = await dialog.showMessageBox(mainWindow, {
+      type: 'error',
+      buttons: ['Quit Anyway', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      message: 'Could not determine tunnel status',
+      detail: `Identity status could not be checked: ${e.message}\n\nAny running tunnels will keep running after the app quits if you quit anyway.`
+    });
+    if (choice.response === 0) {
+      forceQuit = true;
+      app.quit();
+    }
+    return;
+  }
   const running = identities.filter((i) => i.running);
   if (running.length === 0) {
     forceQuit = true;

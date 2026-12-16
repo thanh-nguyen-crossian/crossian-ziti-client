@@ -28,9 +28,18 @@ tabLogs.addEventListener('click', () => showTab(viewLogs));
 
 const identityListEl = document.getElementById('identity-list');
 const noIdentitiesEl = document.getElementById('no-identities');
+const identitiesErrorEl = document.getElementById('identities-error');
 
 async function refreshIdentities() {
-  const identities = await window.ztClient.listIdentities();
+  let identities;
+  try {
+    identities = await window.ztClient.listIdentities();
+  } catch (e) {
+    identitiesErrorEl.textContent = 'Could not load identities: ' + e.message;
+    identitiesErrorEl.classList.remove('hidden');
+    return;
+  }
+  identitiesErrorEl.classList.add('hidden');
   identityListEl.innerHTML = '';
   noIdentitiesEl.classList.toggle('hidden', identities.length > 0);
 
@@ -44,8 +53,11 @@ async function refreshIdentities() {
     nameEl.className = 'identity-name';
     nameEl.textContent = identity.displayName;
     const statusEl = document.createElement('div');
-    statusEl.className = 'identity-status ' + (identity.running ? 'status-connected' : 'status-disconnected');
-    statusEl.textContent = identity.running ? 'Connected' : 'Disconnected';
+    const statusClass = identity.status === 'error'
+      ? 'status-error'
+      : (identity.running ? 'status-connected' : 'status-disconnected');
+    statusEl.className = 'identity-status ' + statusClass;
+    statusEl.textContent = identity.status === 'error' ? 'Unknown (error)' : (identity.running ? 'Connected' : 'Disconnected');
     info.appendChild(nameEl);
     info.appendChild(statusEl);
 
