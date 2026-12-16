@@ -705,7 +705,8 @@ function connectIdentity(name) {
         // predictable, world-readable permission regardless of whatever
         // (possibly restrictive, e.g. 077/027 on a CIS-hardened host) umask
         // the sudo-prompt/pkexec process happened to inherit from its
-        // environment. This only affects the pidfile: the log file is
+        // environment. Of the two files (log, pidfile), this only affects
+        // the pidfile: the log file is
         // pre-created by the unprivileged user above at a fixed mode (0600),
         // and root's `exec 4>> ...` on that already-existing file does not
         // change its mode, so the log keeps whatever permission it was
@@ -774,12 +775,25 @@ function disconnectIdentity(name) {
         }
         const cmd = `kill ${pid}`;
         sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
-          if (error) {
-            reject(new Error(stderr ? stderr.toString() : error.message));
-            return;
+          // This callback runs after the surrounding try/catch above has
+          // already returned, so nothing out here catches a throw from its
+          // own body (e.g. cleanupPidFile's unlinkSync racing a concurrent
+          // removal and hitting an unexpected error) -- that would
+          // otherwise become an unhandled exception AND leave this
+          // disconnectIdentity promise settled neither way, hanging
+          // forever with no visible error. Wrap the whole body and always
+          // settle via reject/resolve, same pattern as connectIdentity's
+          // sudo.exec callback above.
+          try {
+            if (error) {
+              reject(new Error(stderr ? stderr.toString() : error.message));
+              return;
+            }
+            cleanupPidFile(name);
+            resolve();
+          } catch (err) {
+            reject(err);
           }
-          cleanupPidFile(name);
-          resolve();
         });
       } catch (err) {
         reject(err);
@@ -937,6 +951,15 @@ async function refreshTray() {
   if (!tray) return;
   try {
     const identities = await listIdentities();
+    // An identity with status === 'error' (e.g. an unreadable pidfile) has
+    // an unknown true state, which might be "still running" -- rendering a
+    // confident "Disconnected" in that case would be exactly the silent-
+    // orphan outcome the status: 'error' field exists to surface. Leave the
+    // tray showing its previous/last-known state unchanged instead, the
+    // same treatment already used below for a hard listIdentities failure.
+    if (identities.some((i) => i.status === 'error')) {
+      return;
+    }
     const anyConnected = identities.some((i) => i.running);
     tray.setImage(trayIconFor(anyConnected));
     tray.setToolTip(anyConnected ? 'Crossian Zero Trust Client - Connected' : 'Crossian Zero Trust Client - Disconnected');
@@ -1017,19 +1040,34 @@ async function handleQuitRequest() {
     return;
   }
   const running = identities.filter((i) => i.running);
-  if (running.length === 0) {
+  // An identity with status === 'error' (pidfile unreadable, e.g. EACCES)
+  // has an unknown true state -- it might actually still be running, just
+  // unconfirmable -- so it must not be treated the same as a genuinely
+  // not-running identity (which would let the app quit with zero warning
+  // dialogs). Fold it into the same "running tunnels" confirmation below.
+  const errored = identities.filter((i) => i.status === 'error' && !i.running);
+  if (running.length === 0 && errored.length === 0) {
     forceQuit = true;
     app.quit();
     return;
   }
   const names = running.map((i) => i.displayName).join(', ');
+  const unknownNames = errored.map((i) => i.displayName).join(', ');
+  const detailLines = [];
+  if (names) {
+    detailLines.push(`The following identities are still connected: ${names}.`);
+  }
+  if (unknownNames) {
+    detailLines.push(`The following identities' status could not be determined and may still be running: ${unknownNames}.`);
+  }
+  detailLines.push('They run as background root processes and will keep running after the app quits unless you disconnect them now.');
   const choice = await dialog.showMessageBox(mainWindow, {
     type: 'warning',
     buttons: ['Disconnect and Quit', 'Quit (leave running)', 'Cancel'],
     defaultId: 0,
     cancelId: 2,
     message: 'Zero Trust tunnel(s) still running',
-    detail: `The following identities are still connected: ${names}.\n\nThey run as background root processes and will keep running after the app quits unless you disconnect them now.`
+    detail: detailLines.join('\n\n')
   });
   if (choice.response === 2) {
     return;
@@ -1040,6 +1078,14 @@ async function handleQuitRequest() {
         await disconnectIdentity(identity.name);
       } catch (e) {
         // best effort: continue quitting even if one disconnect fails
+      }
+    }
+    for (const identity of errored) {
+      try {
+        await disconnectIdentity(identity.name);
+      } catch (e) {
+        // best effort: continue quitting even if one disconnect fails
+        // (readPidFile's own error here is also swallowed the same way)
       }
     }
   }
@@ -1063,7 +1109,11 @@ app.on('before-quit', (event) => {
     return;
   }
   event.preventDefault();
-  handleQuitRequest();
+  // Defense-in-depth on top of handleQuitRequest's own internal try/catch
+  // around its listIdentities call: some OTHER unexpected error inside it
+  // could still reject the outer async function, which would otherwise
+  // become an unhandled rejection here.
+  handleQuitRequest().catch(() => {});
 });
 
 app.on('activate', () => {

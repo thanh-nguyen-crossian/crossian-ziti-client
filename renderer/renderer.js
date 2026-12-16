@@ -37,6 +37,11 @@ async function refreshIdentities() {
   } catch (e) {
     identitiesErrorEl.textContent = 'Could not load identities: ' + e.message;
     identitiesErrorEl.classList.remove('hidden');
+    // The previous identity list (from before this failure) must not stay
+    // visible with stale Connect/Disconnect buttons a user could still
+    // click: the app no longer has confidence in that status information.
+    identityListEl.innerHTML = '';
+    noIdentitiesEl.classList.add('hidden');
     return;
   }
   identitiesErrorEl.classList.add('hidden');
@@ -163,7 +168,15 @@ const logsOutputEl = document.getElementById('logs-output');
 let logsPollTimer = null;
 
 async function refreshLogsIdentitySelect() {
-  const identities = await window.ztClient.listIdentities();
+  let identities;
+  try {
+    identities = await window.ztClient.listIdentities();
+  } catch (e) {
+    // Secondary picker, not the main identity list: log and leave it
+    // alone rather than letting the rejection go unhandled.
+    console.error('Could not load identities for logs select:', e.message);
+    return;
+  }
   const previous = logsIdentityEl.value;
   logsIdentityEl.innerHTML = '';
   for (const identity of identities) {
