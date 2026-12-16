@@ -199,6 +199,7 @@ async function refreshLogs() {
   const result = await window.ztClient.readLogs(logsIdentityEl.value);
   if (!result.ok) {
     console.error('Could not read logs:', result.error);
+    logsOutputEl.textContent = `Could not load logs: ${result.error}`;
     return;
   }
   logsOutputEl.textContent = result.text;

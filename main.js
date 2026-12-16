@@ -39,6 +39,7 @@ for (const dir of [CONFIG_DIR, IDENTITIES_DIR, LOGS_DIR]) {
 let mainWindow = null;
 let tray = null;
 let forceQuit = false;
+let quitInProgress = false;
 
 // Identity names are free text from the renderer (and, for listIdentities,
 // derived from filenames on disk). They are used to build file paths and
@@ -938,8 +939,12 @@ function extractHttpsAuthUrl(output) {
   return toHttpsUrlString(match[0]);
 }
 
-function trayIconFor(connected) {
-  const file = connected ? 'tray-connected.png' : 'tray-disconnected.png';
+function trayIconFor(state) {
+  const file = state === true || state === 'connected'
+    ? 'tray-connected.png'
+    : state === 'unknown'
+      ? 'tray-unknown.png'
+      : 'tray-disconnected.png';
   const iconPath = path.join(__dirname, 'build', file);
   if (fs.existsSync(iconPath)) {
     return nativeImage.createFromPath(iconPath);
@@ -968,7 +973,7 @@ async function refreshTray() {
     // Show a distinct "status unknown" state instead of either Connected
     // or Disconnected.
     if (identities.some((i) => i.status === 'error')) {
-      tray.setImage(trayIconFor(false));
+      tray.setImage(trayIconFor('unknown'));
       tray.setToolTip('Crossian Zero Trust Client - Status unknown (one or more identities could not be checked)');
       return;
     }
@@ -1027,6 +1032,24 @@ function createTray() {
 // path change is still found, not just via a live pgrep match) and offer to
 // disconnect them first.
 async function handleQuitRequest() {
+  // Guard against re-entrancy: a second tray Quit click / Cmd+Q while a
+  // disconnect loop or confirmation dialog from a first call is still in
+  // flight would start a parallel run of everything below, including
+  // duplicate dialogs and duplicate password/elevation prompts. The flag is
+  // reset in the finally block so it covers every exit path (normal
+  // returns, early returns, and thrown errors alike).
+  if (quitInProgress) {
+    return;
+  }
+  quitInProgress = true;
+  try {
+    await handleQuitRequestInner();
+  } finally {
+    quitInProgress = false;
+  }
+}
+
+async function handleQuitRequestInner() {
   let identities;
   try {
     identities = await listIdentities();
@@ -1085,10 +1108,11 @@ async function handleQuitRequest() {
   }
   if (choice.response === 0) {
     // Track which disconnect attempts failed/rejected instead of silently
-    // swallowing them -- a rejection here (e.g. the same EACCES that made
-    // an identity's status 'error' in the first place) means `kill` was
-    // never actually run, so quitting as if it succeeded would silently
-    // orphan the tunnel, exactly the outcome this whole fix chain exists
+    // swallowing them -- a rejection here means the kill may not have run,
+    // or may have run but something afterward failed or couldn't be
+    // confirmed (e.g. a later sudo-level error, or cleanupPidFile throwing
+    // unexpectedly), so quitting as if it succeeded would risk silently
+    // orphaning the tunnel, exactly the outcome this whole fix chain exists
     // to prevent.
     const failedDisconnects = [];
     for (const identity of [...running, ...errored]) {
@@ -1105,27 +1129,59 @@ async function handleQuitRequest() {
     // so this also catches the case where an identity is pgrep-running but
     // its pidfile is missing/non-numeric (disconnectIdentity would have
     // resolved as if it succeeded without killing anything).
-    let recheck;
-    try {
-      recheck = await listIdentities();
-    } catch (e) {
-      recheck = null;
+    //
+    // A single immediate check isn't enough: the tunnel binary's SIGTERM
+    // handler calls exit(1), which on macOS runs an atexit handler that
+    // shells out to delete routes -- so there's a real window right after
+    // the kill signal is delivered where the process is still alive (and
+    // still pgrep-matchable) even though the kill genuinely worked. Poll
+    // repeatedly, same interval/timeout as waitForTunnelUp's polling, until
+    // the state comes back clean or the timeout is reached, then build
+    // stillBad from whatever the final poll shows.
+    const RECHECK_TIMEOUT_MS = 3000;
+    const RECHECK_INTERVAL_MS = 300;
+    const recheckDeadline = Date.now() + RECHECK_TIMEOUT_MS;
+    let recheck = null;
+    for (;;) {
+      try {
+        recheck = await listIdentities();
+      } catch (e) {
+        recheck = null;
+      }
+      const clean = recheck !== null && recheck.every((i) => !i.running && i.status !== 'error');
+      if (clean || Date.now() >= recheckDeadline) {
+        break;
+      }
+      await sleep(RECHECK_INTERVAL_MS);
     }
-    const stillBad = [];
+    // Build stillBad keyed by identity name so an identity that is both
+    // still-running (from the re-check) and failed-to-disconnect (from
+    // failedDisconnects) gets a single merged line instead of two
+    // confusing, redundant entries for the same identity.
+    const stillBadByName = new Map();
+    const addStillBad = (name, displayName, reason) => {
+      if (!stillBadByName.has(name)) {
+        stillBadByName.set(name, { displayName, reasons: [] });
+      }
+      stillBadByName.get(name).reasons.push(reason);
+    };
     if (recheck) {
       for (const identity of recheck) {
         if (identity.running) {
-          stillBad.push(`${identity.displayName}: still running`);
+          addStillBad(identity.name, identity.displayName, 'still running');
         } else if (identity.status === 'error') {
-          stillBad.push(`${identity.displayName}: status could not be confirmed`);
+          addStillBad(identity.name, identity.displayName, 'status could not be confirmed');
         }
       }
     } else {
-      stillBad.push('all identities: could not re-check status after disconnecting');
+      addStillBad('__all__', 'all identities', 'could not re-check status after disconnecting');
     }
     for (const { identity, error } of failedDisconnects) {
-      stillBad.push(`${identity.displayName}: could not confirm it is stopped: ${error.message}`);
+      addStillBad(identity.name, identity.displayName, `disconnect attempt failed: ${error.message}`);
     }
+    const stillBad = [...stillBadByName.values()].map(
+      (v) => `${v.displayName}: ${v.reasons.join('; ')}`
+    );
     if (stillBad.length > 0) {
       const secondChoice = await dialog.showMessageBox(mainWindow, {
         type: 'warning',
