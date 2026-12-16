@@ -45,9 +45,12 @@ out to the `ziti-edge-tunnel` binary that you install separately.
   - macOS: download `ziti-edge-tunnel-Darwin_arm64.zip` (Apple Silicon) or
     `ziti-edge-tunnel-Darwin_x86_64.zip` (Intel) from
     https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1,
-    unzip it, then move the binary into a root-owned directory and
-    `chmod +x` it, e.g.:
-    `sudo mv ziti-edge-tunnel /usr/local/bin/ && sudo chmod +x /usr/local/bin/ziti-edge-tunnel`.
+    unzip it, then install it into a root-owned directory with correct
+    ownership and permissions set atomically, e.g.:
+    `sudo mkdir -p /usr/local/bin && sudo install -o root -g wheel -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel`.
+    Do not use `mv` + `chmod`: `mv` preserves the original (unprivileged)
+    owner even when run as root, and `/usr/local/bin` does not exist by
+    default on Apple Silicon Macs, so a plain `mv` to it fails outright.
     Avoid `/opt/homebrew/bin/`: on Apple Silicon it is owned by the current
     user, not root, and this app later runs the binary as root after a
     password prompt — a user-writable install directory would let any
@@ -58,9 +61,13 @@ out to the `ziti-edge-tunnel` binary that you install separately.
     docs, github.com/openziti/homebrew-ziti, no longer exists/404s — do not
     use it.)
   - Linux: download the matching release zip from the same
-    v1.22.1 releases page, unzip it, then move the binary to
-    `/usr/local/bin/` (`sudo mv` + `sudo chmod +x`) — the same root-owned
-    install directory requirement as above applies. The `ziti-edge-tunnel`
+    v1.22.1 releases page, unzip it, then install it into
+    `/usr/local/bin/` with correct ownership and permissions set
+    atomically: `sudo mkdir -p /usr/local/bin && sudo install -o root -g root -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel`
+    — the same root-owned install directory requirement as above applies.
+    Do not use `mv` + `chmod`: `mv` preserves the original (unprivileged)
+    owner even when run as root. Linux has no `wheel` group by default, so
+    use `root` for the group. The `ziti-edge-tunnel`
     AUR package is a secondary/community option only — last checked it was
     at 1.18.2-1, older than v1.22.1, so prefer the release zip.
 - If the binary is missing, the app detects this at startup and shows the
@@ -99,15 +106,6 @@ npm run dist        # build installers with electron-builder
 
 ## Known limitations
 
-- **Ext JWT Login with multiple identities connected.** In ziti-edge-tunnel
-  v1.22.1, a second (and later) `run` instance gets a pid-suffixed IPC
-  socket rather than the default one, and `ext-jwt-login` has no flag
-  (verified against public docs/forum threads; no `ziti-edge-tunnel`
-  binary was available to check `--help` directly) to target a specific
-  instance's socket. With more than one identity connected at once, it may
-  therefore hit the wrong tunnel. The app disables the **Ext JWT Login**
-  button whenever more than one identity is connected, rather than risk a
-  wrong-target login; disconnect other identities first to use it.
 - The macOS build is unsigned (no Apple Developer certificate). On first
   launch, Gatekeeper will block it. On macOS 15+, right-click > Open no
   longer bypasses this. Instead go to System Settings > Privacy & Security,
@@ -123,10 +121,16 @@ npm run dist        # build installers with electron-builder
   version is still within support as of any specific date. As of 2026-12-16,
   Electron 33 (the previous pin) was confirmed EOL (reached end of life
   2025-04-28, per endoflife.date); the pin was bumped to `^45.0.0`, the
-  latest currently-supported major at that time. No `package-lock.json`
+  latest currently-supported major at that time. The pinned
+  `electron-builder` devDependency version (`^25.0.0`) is also somewhat
+  stale (newer major versions exist) but was left as-is since a current
+  safe version number could not be confidently confirmed in the environment
+  that made this change. No `package-lock.json`
   exists and none was generated as part of that bump (no `npm` available in
   the environment that made the change) — generating one is still
-  outstanding and should be done with `npm install` before shipping.
+  outstanding and both the Electron and electron-builder versions plus the
+  lockfile should be double-checked/regenerated with a real `npm install`
+  before any build is shipped.
 - The identity list is a normal window, not a frameless popover anchored
   under the tray icon. Positioning it under `tray.getBounds()` with
   hide-on-blur is a possible follow-up, deprioritized here in favor of the

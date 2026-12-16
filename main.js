@@ -80,8 +80,25 @@ function pidFilePath(name) {
 // Single-quotes a value for safe inclusion in a shell command string, for
 // the sudo-prompt call sites that only accept a command string (never a
 // shell=true exec with interpolated, unvalidated input).
+//
+// Defense-in-depth: sudo-prompt's Linux wrapper nests our command string
+// inside a double-quoted /bin/bash -c "..." argument that is itself parsed
+// by an outer, unprivileged /bin/sh -c before the inner (privileged) shell
+// ever runs it (see the pidVar comment in connectIdentity). That outer
+// double-quoted parsing treats ", $, `, \ and embedded newlines as special
+// REGARDLESS of any inner single-quoting this function applies, since the
+// outer parser has no notion of the inner single-quote regions. None of
+// the values currently passed here (the user's home directory, a name
+// already validated against NAME_RE, and a root-owned binary path checked
+// by verifyBinaryIsRootOwned) can contain these characters today, but
+// reject them outright here too, so a future caller can't reintroduce
+// outer-shell interpretation by passing an unvalidated value through.
 function shQuote(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+  const str = String(value);
+  if (/["$`\\\n]/.test(str)) {
+    throw new Error('Refusing to build shell command: value contains a disallowed character (", $, `, \\, or newline).');
+  }
+  return `'${str.replace(/'/g, `'\\''`)}'`;
 }
 
 // Escapes a string for use inside a regular expression, so it can be
@@ -117,8 +134,12 @@ function resolveZitiBin() {
       }
       // Fall back to the user's normal shell PATH. This runs non-interactively
       // ($SHELL -c '...'), so it does NOT read interactive rc files (.bashrc,
-      // .zshrc, etc.); it only picks up whatever PATH this process already
-      // has (e.g. from the login shell environment it inherited).
+      // .zshrc, etc.); it is primarily driven by whatever PATH this process
+      // already has (e.g. from the login shell environment it inherited),
+      // but may also be influenced by the user's zsh/bash startup files
+      // (~/.zshenv, $BASH_ENV) in addition to the inherited PATH: `zsh -c`
+      // reads ~/.zshenv even non-interactively, and `bash -c` honors
+      // $BASH_ENV if set.
       exec(`command -v ${ZITI_BIN_NAME}`, { shell: process.env.SHELL || '/bin/sh' }, (err2, stdout2) => {
         if (!err2 && stdout2 && stdout2.trim()) {
           resolve(stdout2.trim());
@@ -146,7 +167,24 @@ async function checkBinaryAvailable() {
 // malware and get root on the next Connect/Ext JWT Login, so we refuse to
 // elevate rather than silently trusting a user-writable install path.
 function verifyBinaryIsRootOwned(binPath) {
-  const toCheck = [binPath, path.dirname(binPath)];
+  // Resolve any symlink to its real target first (rather than letting the
+  // later statSync calls follow symlinks implicitly), then check ownership
+  // of that real file and walk up every ancestor directory to (but not
+  // including) `/` itself: a non-root-owned or group/world-writable
+  // ancestor anywhere in the chain would let an unprivileged user replace
+  // something earlier in the path and swap the binary on the next Connect.
+  let realBinPath;
+  try {
+    realBinPath = fs.realpathSync(binPath);
+  } catch (e) {
+    throw new Error(`Cannot resolve ${binPath}: ${e.message}`);
+  }
+  const toCheck = [realBinPath];
+  let dir = path.dirname(realBinPath);
+  while (dir !== path.dirname(dir)) {
+    toCheck.push(dir);
+    dir = path.dirname(dir);
+  }
   for (const p of toCheck) {
     let stat;
     try {
@@ -157,7 +195,9 @@ function verifyBinaryIsRootOwned(binPath) {
     if (stat.uid !== 0) {
       throw new Error(
         `Refusing to elevate: ${p} is not owned by root (uid ${stat.uid}). ` +
-        'Install ziti-edge-tunnel into a root-owned directory (e.g. /usr/local/bin after `sudo mv`).'
+        'Install ziti-edge-tunnel into a root-owned directory with ' +
+        '`sudo install -o root -g wheel -m 0755 <binary> /usr/local/bin/ziti-edge-tunnel` ' +
+        '(use `-g root` instead of `-g wheel` on Linux).'
       );
     }
     if (stat.mode & 0o022) {
@@ -175,7 +215,7 @@ function installInstructions() {
       message: 'ziti-edge-tunnel was not found on this Mac.',
       steps: [
         'Download ziti-edge-tunnel-Darwin_arm64.zip (Apple Silicon) or ziti-edge-tunnel-Darwin_x86_64.zip (Intel) from https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1',
-        'Unzip it, then move the binary to /usr/local/bin/ (e.g. sudo mv ziti-edge-tunnel /usr/local/bin/) and run: sudo chmod +x /usr/local/bin/ziti-edge-tunnel. Avoid /opt/homebrew/bin/: on Apple Silicon it is user-writable, which this app refuses to elevate against.'
+        'Unzip it, then run: sudo mkdir -p /usr/local/bin && sudo install -o root -g wheel -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel. Do not use mv + chmod: mv preserves the original (unprivileged) owner even when run as root. Avoid /opt/homebrew/bin/: on Apple Silicon it is user-writable, which this app refuses to elevate against.'
       ]
     };
   }
@@ -183,7 +223,7 @@ function installInstructions() {
     message: 'ziti-edge-tunnel was not found on this system.',
     steps: [
       'Download the matching release zip from https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1',
-      'Unzip it, then move the binary to /usr/local/bin/ and run: chmod +x ziti-edge-tunnel',
+      'Unzip it, then run: sudo mkdir -p /usr/local/bin && sudo install -o root -g root -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel. Do not use mv + chmod: mv preserves the original (unprivileged) owner even when run as root. Linux has no wheel group by default, so use root for the group.',
       'The AUR ziti-edge-tunnel package is a secondary option only; last checked it was 1.18.2-1, older than v1.22.1'
     ]
   };
@@ -204,8 +244,11 @@ function isRunning(name) {
     // that merely starts with idPath (e.g. identity "a.json" matching a
     // recycled pid's cmdline for "a.json.json"). Anchor the end of idPath
     // to a whitespace boundary or end-of-string so it can only match the
-    // whole argument, not a prefix of a longer one.
-    const pattern = `${escapeRegExp(bin)} run -i ${escapeRegExp(idPath)}($|[[:space:]])`;
+    // whole argument, not a prefix of a longer one. The command line now
+    // also carries `-P <name>` between `run` and `-i` (see connectIdentity),
+    // so match "-i <idPath>" as its own argument anywhere after `run`,
+    // rather than assuming it immediately follows `run`.
+    const pattern = `${escapeRegExp(bin)} run .*-i ${escapeRegExp(idPath)}($|[[:space:]])`;
     // execFile, not a shell exec: the pattern is passed as a real argv
     // element to pgrep, never parsed by a shell.
     execFile('pgrep', ['-f', pattern], (err, stdout) => {
@@ -217,18 +260,16 @@ function isRunning(name) {
 // The tunnel process runs as root (it was started via sudo-prompt), while
 // this check runs as the normal user, so `process.kill(pid, 0)` throwing
 // does NOT mean the process is gone: it reliably throws EPERM against a
-// root-owned pid even though that pid is very much alive. Only ESRCH (or
-// no error at all) means the process is actually gone; EPERM means it
-// exists but we lack permission to signal it, which we treat as "alive".
+// root-owned pid even though that pid is very much alive. Only ESRCH means
+// the process is definitively gone; EPERM and any other unexpected error
+// are conservatively treated as "might still be running" (alive), so we
+// never orphan or duplicate-kill a process we merely failed to signal.
 function isPidAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
   } catch (e) {
-    if (e && e.code === 'EPERM') {
-      return true;
-    }
-    return false;
+    return e.code !== 'ESRCH';
   }
 }
 
@@ -361,19 +402,34 @@ function connectIdentity(name) {
         const idPath = identityPath(name);
         const log = logPath(name);
         const pidFile = pidFilePath(name);
-        // Pre-create the log file as the current (unprivileged) user before
-        // the elevated, root-owned tunnel process appends to it. This narrows
-        // (but does not close) the symlink-swap window in the user-writable
-        // logs directory: the guards below, which run as root immediately
-        // before each write, are what actually refuse to follow a symlink
-        // planted in the gap between this pre-create and root's write.
+        // Unlink and recreate the log file fresh, as the current
+        // (unprivileged) user, immediately before each elevated invocation,
+        // narrowing the window to just this process's own moment of
+        // execution. This is still a best-effort mitigation with a residual
+        // TOCTOU gap (the elevated process below appends with `>>`, which
+        // bash's noclobber does NOT guard), not a fully closed one: a
+        // symlink planted in the user-writable logs directory between this
+        // recreate and root's write would still be followed. The `[ -L ]`
+        // guard below narrows that gap further but does not close it either.
+        if (fs.existsSync(log)) {
+          fs.unlinkSync(log);
+        }
         fs.closeSync(fs.openSync(log, 'a', 0o600));
         if (fs.existsSync(pidFile)) {
           fs.unlinkSync(pidFile);
         }
         // Guard, as root, against the log path or pidfile path having been
         // swapped for a symlink since we touched them above as the
-        // unprivileged user: refuse to write if either is a symlink.
+        // unprivileged user: refuse to follow a symlink for either. For the
+        // pidfile, `set -C` (noclobber) is added immediately before its `>`
+        // write below: bash's noclobber refuses to open a target that's a
+        // symlink-to-nonexistent, or a symlink/regular-file that already
+        // exists, for `>` redirection specifically, which narrows that
+        // window further on top of the `[ -L ]` precheck. The log file is
+        // opened with `>>` (append), which noclobber does NOT guard, so the
+        // unlink-and-recreate above plus the `[ -L ]` precheck are the only
+        // mitigations for it; this remains a best-effort reduction of the
+        // TOCTOU window, not a closed one.
         const guardLog = `[ -L ${shQuote(log)} ] && exit 1; `;
         const guardPidFile = `[ -L ${shQuote(pidFile)} ] && exit 1; `;
         // sudo-prompt's Linux path wraps our command string inside a
@@ -388,7 +444,12 @@ function connectIdentity(name) {
         // file with no such quoting layer, so `$!` must stay unescaped there
         // or the literal backslash would end up in the script.
         const pidVar = process.platform === 'linux' ? '\\$!' : '$!';
-        const cmd = `${guardLog}${guardPidFile}${shQuote(ZITI_BIN_PATH)} run -i ${shQuote(idPath)} >> ${shQuote(log)} 2>&1 & echo ${pidVar} > ${shQuote(pidFile)}`;
+        // -P <name> targets this identity's own named IPC socket, so each
+        // connected identity gets a distinct, unambiguous instance (see the
+        // comment above extJwtLogin for why this matters). -i <idPath> is
+        // kept as-is (not reordered/removed): isRunning/pidLooksLikeOurTunnel
+        // match on `-i <idPath>` in the process command line.
+        const cmd = `${guardLog}${guardPidFile}${shQuote(ZITI_BIN_PATH)} run -P ${shQuote(name)} -i ${shQuote(idPath)} >> ${shQuote(log)} 2>&1 & set -C; echo ${pidVar} > ${shQuote(pidFile)}`;
         sudo.exec(cmd, SUDO_OPTS, async (error, stdout, stderr) => {
           if (error) {
             reject(new Error(stderr ? stderr.toString() : error.message));
@@ -446,20 +507,16 @@ function disconnectIdentity(name) {
   });
 }
 
-// NOTE on multi-instance targeting: when more than one identity is
-// connected at once, each `ziti-edge-tunnel run` instance beyond the first
-// gets a pid-suffixed IPC socket (ziti-edge-tunnel.sock.<pid>) rather than
-// the default one, per v1.22.1. A bare `ext-jwt-login -i <idPath>` has no
-// way to target a specific instance's socket, so it may hit the wrong
-// tunnel's IPC socket in that situation. We could not verify, from the
-// v1.22.1 CLI `--help` output, that `ext-jwt-login`/`run` expose a flag to
-// pin an explicit IPC socket path (no `ziti-edge-tunnel` binary was
-// available to check `--help` directly, and public docs/forum threads
-// found do not document one). Rather than guess a flag name, the caller
-// (see the ext-jwt-login IPC handler and renderer.js) disables Ext JWT
-// Login in the UI whenever more than one identity is connected, so this
-// is never invoked in that situation; this function does not attempt any
-// instance-targeting flag.
+// Each identity's tunnel instance is targeted directly by name via the
+// global `-P|--pipe <name>` flag (parsed before subcommand dispatch, per
+// v1.22.1), which selects a specific tunnel instance's IPC socket instead
+// of the default one. This avoids the ambiguous-instance problem entirely
+// when more than one identity is connected: without it, 2+ live tunnel
+// sockets trigger an interactive "which instance?" prompt on stdin inside
+// the CLI, which would hang on Linux (stdin never closes under exec) or
+// silently pick the wrong instance on macOS (stdin EOF). `name` has
+// already been validated against NAME_RE, which matches the same
+// [A-Za-z0-9-._] charset `-P` accepts, so it is used directly here.
 function extJwtLogin(name) {
   return new Promise((resolve, reject) => {
     if (!ZITI_BIN_PATH) {
@@ -473,7 +530,7 @@ function extJwtLogin(name) {
       return;
     }
     const idPath = identityPath(name);
-    const cmd = `${shQuote(ZITI_BIN_PATH)} ext-jwt-login -i ${shQuote(idPath)}`;
+    const cmd = `${shQuote(ZITI_BIN_PATH)} ext-jwt-login -P ${shQuote(name)} -i ${shQuote(idPath)}`;
     sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
       if (error) {
         reject(new Error(stderr ? stderr.toString() : error.message));
@@ -526,12 +583,13 @@ function toHttpsUrlString(value) {
 }
 
 // Looks for a URL in a parsed ext-jwt-login JSON response. ziti-edge-tunnel
-// replies with structured JSON on success; the field holding the login URL
-// has been observed as `Data.url` (and, per this app's original author
-// comment, possibly `Data` itself as a plain URL string in some versions/
-// cases) - we were not able to fully verify the exact v1.22.1 schema against
-// the CLI itself (no binary available in this environment), so both shapes
-// are checked defensively.
+// replies with structured JSON on success; the confirmed v1.22.1 schema is
+// `{"Success","Error","Data":{"identifier","url"},"Code"}` (per
+// lib/ziti-tunnel-cbs/include/ziti/ziti_tunnel_cbs.h and
+// ziti_tunnel_ctrl.c in the v1.22.1 source), with the login URL at
+// `Data.url`. The other shapes below (`Data` as a plain string, `URL`
+// instead of `url`, a top-level `url`) are kept as defensive fallbacks in
+// case of version drift, but are not the confirmed schema.
 function findAuthUrlInParsedResponse(parsed) {
   if (!parsed || typeof parsed !== 'object') {
     return null;
@@ -552,10 +610,12 @@ function findAuthUrlInParsedResponse(parsed) {
 
 // Extracts an auth URL from ziti-edge-tunnel's ext-jwt-login output. Parses
 // the output as JSON first and reads the URL out of the parsed object,
-// since the regex below can otherwise grab trailing JSON punctuation (e.g.
-// a closing quote and comma right after the URL). Only if JSON parsing
-// fails (or yields no usable URL) do we fall back to the regex, trimming
-// any trailing quote/punctuation characters off the match first.
+// per the confirmed v1.22.1 schema (see findAuthUrlInParsedResponse). Only
+// if JSON parsing fails (or yields no usable URL) do we fall back to a
+// regex whose character class excludes quote/bracket characters, so it
+// cannot grab trailing JSON punctuation even on compact (non-pretty-
+// printed) JSON; v1.22.1 always pretty-prints, so this fallback path
+// should not be hit in practice.
 function extractHttpsAuthUrl(output) {
   const text = String(output || '');
   try {
@@ -570,12 +630,11 @@ function extractHttpsAuthUrl(output) {
   } catch (e) {
     // Not JSON (or JSON without a usable URL field); fall back to regex.
   }
-  const match = /(https?:\/\/\S+)/.exec(text);
+  const match = /https:\/\/[^\s"'<>]+/.exec(text);
   if (!match) {
     return null;
   }
-  const trimmed = match[1].replace(/["',)\]}]+$/, '');
-  return toHttpsUrlString(trimmed);
+  return toHttpsUrlString(match[0]);
 }
 
 function trayIconFor(connected) {
