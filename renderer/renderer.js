@@ -68,6 +68,8 @@ async function refreshIdentities() {
 
     const extLoginBtn = document.createElement('button');
     extLoginBtn.textContent = 'Ext JWT Login';
+    extLoginBtn.disabled = !identity.running;
+    extLoginBtn.title = identity.running ? '' : 'Connect this identity first';
     extLoginBtn.addEventListener('click', async () => {
       extLoginBtn.disabled = true;
       const result = await window.ztClient.extJwtLogin(identity.name);

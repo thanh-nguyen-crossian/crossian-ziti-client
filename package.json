@@ -6,6 +6,10 @@
   "main": "main.js",
   "license": "Apache-2.0",
   "private": true,
+  "author": {
+    "name": "Crossian DevSecOps",
+    "email": "devsecops@crossian.com"
+  },
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder"
@@ -24,6 +28,7 @@
       "main.js",
       "preload.js",
       "renderer/**/*",
+      "build/*.png",
       "package.json"
     ],
     "mac": {

@@ -42,11 +42,19 @@ out to the `ziti-edge-tunnel` binary that you install separately.
 - The `ziti-edge-tunnel` binary installed and on your `PATH`, version
   matching [ziti-tunnel-sdk-c v1.22.1](https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1)
   or later:
-  - macOS: `brew install openziti/ziti/ziti-edge-tunnel` (if that tap is
-    available), otherwise download a release from
-    https://github.com/openziti/ziti-tunnel-sdk-c/releases
-  - Linux: the `ziti-edge-tunnel` AUR package, or download a release from
-    https://github.com/openziti/ziti-tunnel-sdk-c/releases
+  - macOS: download `ziti-edge-tunnel-Darwin_arm64.zip` (Apple Silicon) or
+    `ziti-edge-tunnel-Darwin_x86_64.zip` (Intel) from
+    https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1,
+    unzip it, then move the binary to `/opt/homebrew/bin/` or
+    `/usr/local/bin/` and `chmod +x` it.
+    (The `openziti/ziti/ziti-edge-tunnel` Homebrew tap referenced by older
+    docs, github.com/openziti/homebrew-ziti, no longer exists/404s — do not
+    use it.)
+  - Linux: download the matching release zip from the same
+    v1.22.1 releases page, unzip it, then move the binary to
+    `/usr/local/bin/` and `chmod +x` it. The `ziti-edge-tunnel` AUR package
+    is a secondary/community option only — last checked it was at
+    1.18.2-1, older than v1.22.1, so prefer the release zip.
 - If the binary is missing, the app detects this at startup and shows the
   install instructions above instead of crashing.
 
@@ -84,9 +92,21 @@ npm run dist        # build installers with electron-builder
 ## Known limitations
 
 - The macOS build is unsigned (no Apple Developer certificate). On first
-  launch, Gatekeeper will block it. Right-click the app in Finder, choose
-  **Open**, then confirm in the dialog that appears — this is required only
-  once.
+  launch, Gatekeeper will block it. On macOS 15+, right-click > Open no
+  longer bypasses this. Instead go to System Settings > Privacy & Security,
+  scroll down to the blocked-app notice, and click **Open Anyway**. As a
+  terminal alternative, you can clear the quarantine attribute yourself:
+  `xattr -dr com.apple.quarantine "/Applications/Crossian Zero Trust Client.app"`.
 - No telemetry, no analytics, no auto-update.
 - Identity files and `*.jwt` tokens are never committed to this repository
   (see `.gitignore`).
+- The pinned Electron devDependency version should be checked against
+  Electron's official support schedule (https://www.electronjs.org/docs/latest/tutorial/electron-timelines)
+  before shipping a release; this repo does not assert that the pinned
+  version is still within support as of any specific date.
+- The identity list is a normal window, not a frameless popover anchored
+  under the tray icon. Positioning it under `tray.getBounds()` with
+  hide-on-blur is a possible follow-up, deprioritized here in favor of the
+  security fixes in this change.
+- `build/` holds committed, in-repo assets (tray icons); only packaged
+  build *output* directories (`build/out/`, `dist/`) are gitignored.
