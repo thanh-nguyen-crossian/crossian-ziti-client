@@ -338,7 +338,12 @@ function readPidFile(name) {
   if (!fs.existsSync(pf)) {
     return null;
   }
-  const raw = fs.readFileSync(pf, 'utf8').trim();
+  let raw;
+  try {
+    raw = fs.readFileSync(pf, 'utf8').trim();
+  } catch (e) {
+    return null;
+  }
   if (!/^[0-9]+$/.test(raw)) {
     return null;
   }
@@ -546,30 +551,38 @@ function connectIdentity(name) {
         // only a best-effort narrowing of the window, not a closed race by
         // itself: a same-user process could still repoint the symlink
         // between this `[ -L ]` precheck and root's open() just below. The
-        // log file is opened with `>>` (append) and the pidfile slot is
-        // claimed with `set -C; exec 3> ...` (noclobber, which refuses an
-        // existing symlink or regular file for `>` redirection specifically,
-        // but does not protect a target that does not yet exist). To narrow
-        // the window further, both are opened on their own fd (log: `exec
-        // 4>> ... || exit 1`; pidfile: `set -C; exec 3> ... || exit 1`) and
-        // then, BEFORE the tunnel process is ever started, each resulting
-        // open file is verified via its `/dev/fd/N` alias to be (a) a
-        // regular file and (b) owned by the invoking (unprivileged) user
-        // with exactly one hard link — the legitimate log file and pidfile,
-        // freshly created/unlinked by the unprivileged user just above,
-        // always satisfy both. A symlink repointed at an existing
-        // root-owned file would open as that file (owned by root, not the
-        // invoking user) and fail the ownership check, so the script exits
-        // before the tunnel ever runs, before anything is WRITTEN to that
-        // fd. This guarantees the tunnel's own log output and pid are never
-        // written to a hijacked target; it does NOT prevent the open()/
-        // create() side effect itself from happening as root: a symlink
-        // repointed at a currently-nonexistent path still results in an
-        // empty root-owned file being created at the attacker's chosen
-        // location (the open() itself runs as root, before any check here
-        // can run), and a symlink to a device or FIFO still gets opened as
-        // root, even though the subsequent write is what's actually
-        // guarded. `stat`'s format flags/specifiers differ between GNU
+        // log and pidfile cases differ in what their open mode actually
+        // guards once that precheck has passed:
+        // - Log file: opened with `>>` (append), which creates the target
+        //   if it's missing and otherwise just opens whatever is there. A
+        //   symlink to an existing regular file opens that file as root; a
+        //   symlink to a device or FIFO opens that as root too; a symlink
+        //   to a currently-nonexistent path still results in an empty
+        //   root-owned file being created at the attacker's chosen
+        //   location (the open() itself runs as root, before any check
+        //   here can run). The `[ -f ... ]` and ownership checks below
+        //   catch all of these before anything is WRITTEN to the fd, but
+        //   do not prevent the open()/create() side effect itself.
+        // - Pidfile: the slot is claimed with `set -C; exec 3> ...`
+        //   (noclobber), which refuses an existing symlink to an existing
+        //   regular file, and refuses a dangling symlink (EEXIST in both
+        //   cases), so most hijack attempts fail before any file is opened
+        //   or created at all. It does not refuse an existing symlink to a
+        //   non-regular target (e.g. a device or FIFO), which would still
+        //   open as root; the `[ -f ... ]` and ownership checks below catch
+        //   that case before the pid is ever written.
+        // Either way, before the tunnel process is ever started, each
+        // resulting open file is verified via its `/dev/fd/N` alias to be
+        // (a) a regular file and (b) owned by the expected uid with
+        // exactly one hard link. The expected uid differs between the two:
+        // the log file is pre-created by the unprivileged user just above
+        // (before elevation), so it's expected to be owned by the invoking
+        // uid; the pidfile is freshly created by this root `exec 3> ...`
+        // itself (the file didn't exist before elevation), so it's
+        // expected to be owned by root (uid 0). A symlink repointed at an
+        // existing file owned by neither of those uids fails the
+        // corresponding ownership check, so the script exits before the
+        // tunnel ever runs. `stat`'s format flags/specifiers differ between GNU
         // (Linux) and BSD (macOS) `stat`. On Linux, `/dev/fd/N` is itself a
         // symlink into `/proc/self/fd/N`; without `-L`, `stat` would lstat
         // that symlink itself, which always reports owner uid 0 (the
@@ -610,15 +623,16 @@ function connectIdentity(name) {
         // verified above (see that comment for the full rationale): `set
         // -C; exec 3> ... || exit 1` atomically opens (and noclobber-
         // guards) the pidfile on fd 3, then `/dev/fd/3` is verified to be a
-        // regular file owned by the invoking user with exactly one hard
-        // link, BEFORE the pid is ever written to it — closing the same
-        // symlink-to-device/already-open-target race for the pidfile that
-        // the log fd check closes for the log file.
+        // regular file owned by root (uid 0, since this `exec 3> ...`
+        // itself is what creates the pidfile, running as the elevated
+        // root process) with exactly one hard link, BEFORE the pid is
+        // ever written to it — closing the symlink-to-device race for the
+        // pidfile that noclobber alone doesn't rule out.
         const claimAndVerifyPidFd =
           `set -C; exec 3> ${shQuote(pidFile)} || { echo "failed to claim pid file" >&2; exit 1; }; ` +
           `[ -f /dev/fd/3 ] || { echo "pid file fd 3 is not a regular file" >&2; exit 1; }; ` +
           `PIDFDSTAT=${dollar}(${statFdCmd(3)}) || { echo "failed to stat pid file fd 3" >&2; exit 1; }; ` +
-          `case "${dollar}PIDFDSTAT" in "${myUid} 1") ;; *) { echo "pid file fd verification failed: unexpected owner or link count" >&2; exit 1; } ;; esac; `;
+          `case "${dollar}PIDFDSTAT" in "0 1") ;; *) { echo "pid file fd verification failed: unexpected owner or link count" >&2; exit 1; } ;; esac; `;
         const pidVar = process.platform === 'linux' ? '\\$!' : '$!';
         // -P <name> targets this identity's own named IPC socket, so each
         // connected identity gets a distinct, unambiguous instance (see the
