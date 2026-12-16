@@ -39,8 +39,10 @@ out to the `ziti-edge-tunnel` binary that you install separately.
 ## Prerequisites
 
 - Node.js and npm.
-- The `ziti-edge-tunnel` binary installed and on your `PATH`, version
-  matching [ziti-tunnel-sdk-c v1.22.1](https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1)
+- The `ziti-edge-tunnel` binary installed at a location this app can find
+  (see the exact locations/instructions below) — it does not need to be on
+  your `PATH`, version matching
+  [ziti-tunnel-sdk-c v1.22.1](https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1)
   or later:
   - macOS: download `ziti-edge-tunnel-Darwin_arm64.zip` (Apple Silicon) or
     `ziti-edge-tunnel-Darwin_x86_64.zip` (Intel) from
