@@ -706,8 +706,8 @@ function connectIdentity(name) {
         // (possibly restrictive, e.g. 077/027 on a CIS-hardened host) umask
         // the sudo-prompt/pkexec process happened to inherit from its
         // environment. Of the two files (log, pidfile), this only affects
-        // the pidfile: the log file is
-        // pre-created by the unprivileged user above at a fixed mode (0600),
+        // the pidfile: the log file is pre-created by the unprivileged user
+        // above at a fixed mode (0600),
         // and root's `exec 4>> ...` on that already-existing file does not
         // change its mode, so the log keeps whatever permission it was
         // created with regardless of this umask. Without the pidfile side
@@ -951,18 +951,29 @@ async function refreshTray() {
   if (!tray) return;
   try {
     const identities = await listIdentities();
-    // An identity with status === 'error' (e.g. an unreadable pidfile) has
-    // an unknown true state, which might be "still running" -- rendering a
-    // confident "Disconnected" in that case would be exactly the silent-
-    // orphan outcome the status: 'error' field exists to surface. Leave the
-    // tray showing its previous/last-known state unchanged instead, the
-    // same treatment already used below for a hard listIdentities failure.
-    if (identities.some((i) => i.status === 'error')) {
+    const anyConnected = identities.some((i) => i.running);
+    if (anyConnected) {
+      // A confirmed running identity is real signal and must not be masked
+      // by some OTHER, unrelated identity's status === 'error' -- that would
+      // hide an actual connection behind a stale/unknown-state icon.
+      tray.setImage(trayIconFor(true));
+      tray.setToolTip('Crossian Zero Trust Client - Connected');
       return;
     }
-    const anyConnected = identities.some((i) => i.running);
-    tray.setImage(trayIconFor(anyConnected));
-    tray.setToolTip(anyConnected ? 'Crossian Zero Trust Client - Connected' : 'Crossian Zero Trust Client - Disconnected');
+    // No identity is confirmed running. If any identity's status is
+    // 'error' (e.g. an unreadable pidfile), its true state is unknown --
+    // it might actually still be running, just unconfirmable -- so
+    // rendering a confident "Disconnected" here would be exactly the
+    // silent-orphan outcome the status: 'error' field exists to surface.
+    // Show a distinct "status unknown" state instead of either Connected
+    // or Disconnected.
+    if (identities.some((i) => i.status === 'error')) {
+      tray.setImage(trayIconFor(false));
+      tray.setToolTip('Crossian Zero Trust Client - Status unknown (one or more identities could not be checked)');
+      return;
+    }
+    tray.setImage(trayIconFor(false));
+    tray.setToolTip('Crossian Zero Trust Client - Disconnected');
   } catch (e) {
     // Leave the tray icon/tooltip as they were rather than crashing this
     // background poll (bare call and the setInterval below) on a listing
@@ -1073,19 +1084,59 @@ async function handleQuitRequest() {
     return;
   }
   if (choice.response === 0) {
-    for (const identity of running) {
+    // Track which disconnect attempts failed/rejected instead of silently
+    // swallowing them -- a rejection here (e.g. the same EACCES that made
+    // an identity's status 'error' in the first place) means `kill` was
+    // never actually run, so quitting as if it succeeded would silently
+    // orphan the tunnel, exactly the outcome this whole fix chain exists
+    // to prevent.
+    const failedDisconnects = [];
+    for (const identity of [...running, ...errored]) {
       try {
         await disconnectIdentity(identity.name);
       } catch (e) {
-        // best effort: continue quitting even if one disconnect fails
+        failedDisconnects.push({ identity, error: e });
       }
     }
-    for (const identity of errored) {
-      try {
-        await disconnectIdentity(identity.name);
-      } catch (e) {
-        // best effort: continue quitting even if one disconnect fails
-        // (readPidFile's own error here is also swallowed the same way)
+    // Re-check actual state after the disconnect attempts complete, rather
+    // than trusting that disconnectIdentity's promise resolving means the
+    // tunnel is really gone. listIdentities uses isIdentityAlreadyRunning,
+    // which covers both the pgrep-based and pidfile-based running checks,
+    // so this also catches the case where an identity is pgrep-running but
+    // its pidfile is missing/non-numeric (disconnectIdentity would have
+    // resolved as if it succeeded without killing anything).
+    let recheck;
+    try {
+      recheck = await listIdentities();
+    } catch (e) {
+      recheck = null;
+    }
+    const stillBad = [];
+    if (recheck) {
+      for (const identity of recheck) {
+        if (identity.running) {
+          stillBad.push(`${identity.displayName}: still running`);
+        } else if (identity.status === 'error') {
+          stillBad.push(`${identity.displayName}: status could not be confirmed`);
+        }
+      }
+    } else {
+      stillBad.push('all identities: could not re-check status after disconnecting');
+    }
+    for (const { identity, error } of failedDisconnects) {
+      stillBad.push(`${identity.displayName}: could not confirm it is stopped: ${error.message}`);
+    }
+    if (stillBad.length > 0) {
+      const secondChoice = await dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        buttons: ['Quit Anyway', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1,
+        message: 'Could not confirm all tunnels were disconnected',
+        detail: `The following could not be confirmed stopped:\n\n${stillBad.join('\n')}\n\nQuitting now may leave a tunnel running as a background root process.`
+      });
+      if (secondChoice.response !== 0) {
+        return;
       }
     }
   }
@@ -1113,7 +1164,7 @@ app.on('before-quit', (event) => {
   // around its listIdentities call: some OTHER unexpected error inside it
   // could still reject the outer async function, which would otherwise
   // become an unhandled rejection here.
-  handleQuitRequest().catch(() => {});
+  handleQuitRequest().catch((e) => console.error('handleQuitRequest failed:', e));
 });
 
 app.on('activate', () => {
@@ -1219,6 +1270,10 @@ ipcMain.handle('remove-identity', async (event, name) => {
 });
 
 ipcMain.handle('read-logs', async (event, name) => {
-  validateIdentityName(name);
-  return readLogTail(name);
+  try {
+    validateIdentityName(name);
+    return { ok: true, text: readLogTail(name) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
 });

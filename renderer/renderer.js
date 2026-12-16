@@ -196,8 +196,12 @@ async function refreshLogs() {
     logsOutputEl.textContent = '';
     return;
   }
-  const text = await window.ztClient.readLogs(logsIdentityEl.value);
-  logsOutputEl.textContent = text;
+  const result = await window.ztClient.readLogs(logsIdentityEl.value);
+  if (!result.ok) {
+    console.error('Could not read logs:', result.error);
+    return;
+  }
+  logsOutputEl.textContent = result.text;
   logsOutputEl.scrollTop = logsOutputEl.scrollHeight;
 }
 
