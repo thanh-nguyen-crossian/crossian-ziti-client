@@ -1,0 +1,45 @@
+{
+  "name": "crossian-zt-client",
+  "productName": "Crossian Zero Trust Client",
+  "version": "1.0.0",
+  "description": "Cross-platform tray GUI wrapper for ziti-edge-tunnel (OpenZiti), for org members without an Apple ID/App Store account and for Linux users.",
+  "main": "main.js",
+  "license": "Apache-2.0",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder"
+  },
+  "dependencies": {
+    "sudo-prompt": "^9.2.1"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "com.crossian.zt-client",
+    "productName": "Crossian Zero Trust Client",
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.utilities",
+      "identity": null
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Utility"
+    }
+  }
+}

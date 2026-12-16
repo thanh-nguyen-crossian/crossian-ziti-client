@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Crossian Zero Trust Client</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="binary-warning" class="warning hidden">
+    <p id="binary-warning-message"></p>
+    <ul id="binary-warning-steps"></ul>
+  </div>
+
+  <header>
+    <h1>Crossian Zero Trust Client</h1>
+    <nav>
+      <button id="tab-identities" class="tab active">Identities</button>
+      <button id="tab-enroll" class="tab">Enroll</button>
+      <button id="tab-logs" class="tab">Logs</button>
+    </nav>
+  </header>
+
+  <section id="view-identities" class="view">
+    <div id="identity-list"></div>
+    <p id="no-identities" class="hint hidden">No identities enrolled yet. Use the Enroll tab to add one.</p>
+  </section>
+
+  <section id="view-enroll" class="view hidden">
+    <h2>Enroll a new identity</h2>
+    <label>Identity name</label>
+    <input id="enroll-name" type="text" placeholder="e.g. my-laptop">
+
+    <label>Enrollment token (.jwt file)</label>
+    <div class="row">
+      <input id="enroll-jwt-path" type="text" readonly placeholder="No file selected">
+      <button id="enroll-pick-file">Browse...</button>
+    </div>
+
+    <label>Or paste the JWT token text</label>
+    <textarea id="enroll-jwt-text" rows="4" placeholder="Paste enrollment JWT here"></textarea>
+
+    <button id="enroll-submit">Enroll</button>
+    <p id="enroll-status"></p>
+  </section>
+
+  <section id="view-logs" class="view hidden">
+    <label>Identity</label>
+    <select id="logs-identity"></select>
+    <pre id="logs-output"></pre>
+  </section>
+
+  <script src="renderer.js"></script>
+</body>
+</html>
