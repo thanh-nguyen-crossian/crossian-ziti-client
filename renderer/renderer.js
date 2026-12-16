@@ -33,6 +33,13 @@ async function refreshIdentities() {
   const identities = await window.ztClient.listIdentities();
   identityListEl.innerHTML = '';
   noIdentitiesEl.classList.toggle('hidden', identities.length > 0);
+  // ziti-edge-tunnel (v1.22.1) gives each tunnel instance beyond the first
+  // a pid-suffixed IPC socket, and ext-jwt-login has no known way to target
+  // a specific instance's socket, so it may hit the wrong tunnel when more
+  // than one identity is connected at once. Disable Ext JWT Login in that
+  // situation rather than risk a wrong-target login.
+  const connectedCount = identities.filter((i) => i.running).length;
+  const multipleConnected = connectedCount > 1;
 
   for (const identity of identities) {
     const card = document.createElement('div');
@@ -68,8 +75,14 @@ async function refreshIdentities() {
 
     const extLoginBtn = document.createElement('button');
     extLoginBtn.textContent = 'Ext JWT Login';
-    extLoginBtn.disabled = !identity.running;
-    extLoginBtn.title = identity.running ? '' : 'Connect this identity first';
+    extLoginBtn.disabled = !identity.running || multipleConnected;
+    if (!identity.running) {
+      extLoginBtn.title = 'Connect this identity first';
+    } else if (multipleConnected) {
+      extLoginBtn.title = 'Disabled: more than one identity is connected, and Ext JWT Login cannot be guaranteed to target this one. Disconnect other identities first.';
+    } else {
+      extLoginBtn.title = '';
+    }
     extLoginBtn.addEventListener('click', async () => {
       extLoginBtn.disabled = true;
       const result = await window.ztClient.extJwtLogin(identity.name);
