@@ -116,6 +116,7 @@ function escapeRegExp(value) {
 const COMMON_ZITI_BIN_PATHS = [
   '/usr/bin/ziti-edge-tunnel',
   '/usr/local/bin/ziti-edge-tunnel',
+  '/usr/local/libexec/ziti/ziti-edge-tunnel',
   '/opt/homebrew/bin/ziti-edge-tunnel'
 ];
 
@@ -178,8 +179,8 @@ async function checkBinaryAvailable() {
 // actually running (which can take several seconds, while the user answers
 // the password prompt).
 function verifyBinaryIsRootOwned(binPath) {
-  // Resolve any symlink to its real target first (rather than letting the
-  // later lstatSync calls follow symlinks implicitly), then check ownership
+  // Resolve any symlink to its real target first (rather than relying on
+  // `stat` to follow symlinks implicitly), then check ownership
   // of that real file and walk up every ancestor directory to (but not
   // including) `/` itself: a non-root-owned or group/world-writable
   // ancestor anywhere in the chain would let an unprivileged user replace
@@ -243,7 +244,7 @@ function installInstructions() {
       message: 'ziti-edge-tunnel was not found on this Mac.',
       steps: [
         'Download ziti-edge-tunnel-Darwin_arm64.zip (Apple Silicon) or ziti-edge-tunnel-Darwin_x86_64.zip (Intel) from https://github.com/openziti/ziti-tunnel-sdk-c/releases/tag/v1.22.1',
-        'Unzip it, then run: sudo mkdir -p /usr/local/bin && sudo install -o root -g wheel -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel. Do not use mv + chmod: mv preserves the original (unprivileged) owner even when run as root. Avoid /opt/homebrew/bin/: on Apple Silicon it is user-writable, which this app refuses to elevate against.'
+        'Unzip it, then run: sudo mkdir -p /usr/local/bin && sudo install -o root -g wheel -m 0755 ziti-edge-tunnel /usr/local/bin/ziti-edge-tunnel. Do not use mv + chmod: mv preserves the original (unprivileged) owner even when run as root. Avoid /opt/homebrew/bin/: on Apple Silicon it is user-writable, which this app refuses to elevate against. If /usr/local/bin is itself owned by <you>:admin and group-writable (typical on a Homebrew install, even after a bare chown it stays group-writable unless you also fix the mode bits), either run sudo chown root:wheel /usr/local/bin && sudo chmod 755 /usr/local/bin (warning: this can interfere with future brew link operations into that directory), or, preferred, install into a dedicated root-owned directory instead that does not touch Homebrew'\''s own directory: sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/ziti && sudo install -o root -g wheel -m 0755 ziti-edge-tunnel /usr/local/libexec/ziti/ziti-edge-tunnel. This app already looks for the binary at that path, so no PATH changes are needed.'
       ]
     };
   }
@@ -359,6 +360,27 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// "Already running" check used before starting a new tunnel for an
+// identity. isRunning alone depends on ZITI_BIN_PATH's resolved real path
+// staying identical across calls (it pgreps for "<realBinPath> run ...");
+// if the install path changed between the tunnel being started and this
+// later check (upgrade, symlink repointed), isRunning can wrongly return
+// false for an actually-live tunnel. pidLooksLikeOurTunnel, checked here
+// against the pidfile written at Connect time, does NOT depend on the
+// binary path at all (it only inspects the ps command line for the
+// identity's `-i <idPath>` argument), so treat the identity as running if
+// EITHER check says so.
+async function isIdentityAlreadyRunning(name) {
+  if (await isRunning(name)) {
+    return true;
+  }
+  const pid = readPidFile(name);
+  if (pid && isPidAlive(pid) && (await pidLooksLikeOurTunnel(pid, name))) {
+    return true;
+  }
+  return false;
+}
+
 // Connect-verification and Disconnect both rely on the pidfile written at
 // Connect time (see connectIdentity) as the one mechanism to find the
 // right process, rather than a broad `pkill -f` pattern match.
@@ -436,7 +458,10 @@ function connectIdentity(name) {
         // and re-binds the same named IPC socket out from under the first,
         // still-running instance. This can happen if the UI's view of
         // "not connected" is stale relative to the actual process state.
-        if (await isRunning(name)) {
+        // isIdentityAlreadyRunning (rather than isRunning alone) also
+        // catches the case where ZITI_BIN_PATH's resolved real path has
+        // changed since the tunnel was started (see its own comment).
+        if (await isIdentityAlreadyRunning(name)) {
           reject(new Error(`${name} is already connected. Disconnect it before connecting again.`));
           return;
         }
@@ -455,12 +480,13 @@ function connectIdentity(name) {
         // Unlink and recreate the log file fresh, as the current
         // (unprivileged) user, immediately before each elevated invocation,
         // narrowing the window to just this process's own moment of
-        // execution. This is still a best-effort mitigation with a residual
-        // TOCTOU gap (the elevated process below appends with `>>`, which
-        // bash's noclobber does NOT guard), not a fully closed one: a
-        // symlink planted in the user-writable logs directory between this
-        // recreate and root's write would still be followed. The `[ -L ]`
-        // guard below narrows that gap further but does not close it either.
+        // execution. A symlink planted in the user-writable logs directory
+        // between this recreate and root's open() would still be followed
+        // by the `[ -L ]` precheck's own TOCTOU window below, but the
+        // ownership/link-count verification performed on the resulting
+        // open file descriptor (see openAndVerifyLogFd further down) closes
+        // that gap for real: whatever the elevated open() actually lands
+        // on, it is checked there before the tunnel is ever started.
         // `fs.unlinkSync` (rather than an `existsSync` precheck) is used so
         // a dangling symlink sitting at this path is also removed: a
         // dangling symlink doesn't satisfy `existsSync`, so gating the
@@ -491,17 +517,38 @@ function connectIdentity(name) {
         // exists, for `>` redirection specifically) and bails out, before
         // the tunnel process is ever started, if that claim fails — see the
         // ordering note below. This narrows that window further on top of
-        // the `[ -L ]` precheck. The log file is opened with `>>` (append),
-        // which noclobber does NOT guard, and noclobber itself only refuses
-        // a symlink-to-nonexistent or symlink-to-existing-REGULAR-file: it
-        // does NOT stop a write through a symlink pointed at an existing
-        // non-regular target (e.g. a FIFO, or — as root — a device node
-        // like `/dev/rdiskN`), so the unlink-and-recreate above plus the
-        // `[ -L ]` precheck remain the only mitigations for the log file;
-        // this is a best-effort reduction of the TOCTOU window for both
-        // files, not a closed one.
+        // the `[ -L ]` precheck.
+        //
+        // The log file is opened with `>>` (append), which noclobber does
+        // NOT guard, so the `[ -L ]` precheck alone is only a best-effort
+        // narrowing of the window, not a closed one: a same-user process
+        // could still repoint the symlink between that precheck and root's
+        // open(). To close it for real, the log is opened on its own fd
+        // (`exec 4>> ... || exit 1`) and then, BEFORE the tunnel process is
+        // started, the resulting open file is verified via its `/dev/fd/4`
+        // alias to be (a) a regular file and (b) owned by the invoking
+        // (unprivileged) user with exactly one hard link — the legitimate
+        // log file, freshly created by the unprivileged user just above,
+        // always satisfies both. A symlink repointed at an existing
+        // root-owned file would open as that file (owned by root, not the
+        // invoking user) and fail the ownership check; a symlink repointed
+        // at a nonexistent path would have the new file created by root
+        // (since the open() itself runs as root), which likewise fails the
+        // ownership check. Either way the script exits before the tunnel
+        // ever runs, instead of appending/creating content at whatever the
+        // symlink points to. `stat`'s format flag/specifiers differ between
+        // GNU (Linux) and BSD (macOS) `stat`, hence the platform branch.
+        const myUid = process.getuid();
+        const statLogFdCmd = process.platform === 'linux'
+          ? `stat -c '%u %h' /dev/fd/4`
+          : `stat -f '%u %l' /dev/fd/4`;
         const guardLog = `[ -L ${shQuote(log)} ] && exit 1; `;
         const guardPidFile = `[ -L ${shQuote(pidFile)} ] && exit 1; `;
+        const openAndVerifyLogFd =
+          `exec 4>> ${shQuote(log)} || exit 1; ` +
+          `[ -f /dev/fd/4 ] || exit 1; ` +
+          `LOGFDSTAT=$(${statLogFdCmd}) || exit 1; ` +
+          `case "$LOGFDSTAT" in "${myUid} 1") ;; *) exit 1 ;; esac; `;
         // sudo-prompt's Linux path wraps our command string inside a
         // double-quoted /bin/bash -c "..." argument, which is itself parsed
         // by an outer, unprivileged /bin/sh -c before pkexec/bash ever runs:
@@ -520,17 +567,22 @@ function connectIdentity(name) {
         // kept as-is (not reordered/removed): isRunning/pidLooksLikeOurTunnel
         // match on `-i <idPath>` in the process command line.
         //
-        // Ordering: the pidfile slot is claimed FIRST, via `set -C; exec 3>
+        // Ordering: the log fd is opened and verified first (openAndVerifyLogFd,
+        // see above), then the pidfile slot is claimed, via `set -C; exec 3>
         // <pidfile> || exit 1`, which atomically opens (and noclobber-
         // guards) the pidfile on fd 3 and bails out immediately — before the
         // tunnel process is ever started — if that claim fails (e.g. a
-        // regular file unexpectedly already exists there). Only after the
-        // claim succeeds is the tunnel launched in the background, with fd 3
-        // closed for that child (`3>&-`) so it doesn't inherit the open
-        // pidfile descriptor, and its pid written via `echo $! >&3`. This
+        // regular file unexpectedly already exists there). Only after both
+        // claims succeed is the tunnel launched in the background. The
+        // tunnel's stdout/stderr are redirected to fd 4 (`1>&4 2>&4`, not a
+        // fresh `>> log` that would reopen the path and reintroduce the
+        // symlink race this fix exists to close), and fd 3 and fd 4 are
+        // both closed for that child (`3>&- 4>&-`) right after the dup, so
+        // it doesn't inherit either raw descriptor beyond what it needs for
+        // its own stdout/stderr. The pid is written via `echo $! >&3`. This
         // avoids starting an orphaned, untracked root tunnel process before
         // discovering the pidfile write would have failed.
-        const cmd = `${guardLog}${guardPidFile}set -C; exec 3> ${shQuote(pidFile)} || exit 1; ${shQuote(realBinPath)} run -P ${shQuote(name)} -i ${shQuote(idPath)} >> ${shQuote(log)} 2>&1 3>&- & echo ${pidVar} >&3; exec 3>&-`;
+        const cmd = `${guardLog}${guardPidFile}${openAndVerifyLogFd}set -C; exec 3> ${shQuote(pidFile)} || exit 1; ${shQuote(realBinPath)} run -P ${shQuote(name)} -i ${shQuote(idPath)} 1>&4 2>&4 3>&- 4>&- & echo ${pidVar} >&3; exec 3>&-; exec 4>&-`;
         sudo.exec(cmd, SUDO_OPTS, async (error, stdout, stderr) => {
           if (error) {
             reject(new Error(stderr ? stderr.toString() : error.message));

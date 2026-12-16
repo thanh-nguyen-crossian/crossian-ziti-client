@@ -58,10 +58,19 @@ out to the `ziti-edge-tunnel` binary that you install separately.
     Connect, so this app refuses to elevate if the binary, or any ancestor
     directory walking up from it to (but not including) the filesystem
     root, isn't owned by root and free of group/other write access.
-    If `/usr/local/bin` on your Mac is itself not owned by root (some older
-    Intel Homebrew installs set it to your user), either
-    `sudo chown root:wheel /usr/local/bin` first, or install to a different
-    root-owned directory.
+    If `/usr/local/bin` on your Mac is itself not owned by root, or is
+    group-writable (Homebrew's own `/usr/local/bin` is typically
+    `drwxrwxr-x` owned by `<you>:admin` — still group-writable even after a
+    bare `chown`, which this app's ownership check still refuses), you have
+    two options:
+    - `sudo chown root:wheel /usr/local/bin && sudo chmod 755 /usr/local/bin`
+      — note this can interfere with future `brew link` operations into
+      that directory, since Homebrew expects to manage it as group-writable.
+    - (preferred) Install into a dedicated root-owned directory instead,
+      which doesn't touch Homebrew's own directory at all:
+      `sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/ziti && sudo install -o root -g wheel -m 0755 ziti-edge-tunnel /usr/local/libexec/ziti/ziti-edge-tunnel`.
+      This app already looks for the binary at that path, so no `PATH`
+      changes are needed.
     (The `openziti/ziti/ziti-edge-tunnel` Homebrew tap referenced by older
     docs, github.com/openziti/homebrew-ziti, no longer exists/404s — do not
     use it.)
@@ -110,8 +119,24 @@ npm run dist        # build installers with electron-builder
    on that identity's row.
 8. Use the **Logs** tab to tail the tunnel's output for that identity.
 
-## Known limitations
+## Known limitations / Security model
 
+- **macOS elevation (`sudo-prompt`) same-user-to-root gap.** On macOS,
+  `sudo-prompt`'s `MacCommand` writes the command it is asked to run into a
+  script file inside an app bundle under `os.tmpdir()` (the user's own temp
+  folder), with no explicit restrictive file mode set on that script, and
+  root only executes it AFTER the password prompt is answered. That means
+  a same-user process (e.g. malware already running as you) could rewrite
+  that script during the several-second password-prompt window and get
+  arbitrary root execution — this entirely bypasses this app's own
+  binary-ownership checks (`verifyBinaryIsRootOwned`), since the script
+  `sudo-prompt` manages is a different file from the `ziti-edge-tunnel`
+  binary those checks cover. This is a known tradeoff of using
+  `sudo-prompt` rather than a dedicated signed-helper/launchd-daemon
+  elevation path, and is not fixable from this app's own code without
+  replacing the elevation mechanism itself. Future work: replace
+  `sudo-prompt` with a proper privileged helper tool/launchd daemon for a
+  tighter security boundary.
 - The macOS build is unsigned (no Apple Developer certificate). On first
   launch, Gatekeeper will block it. On macOS 15+, right-click > Open no
   longer bypasses this. Instead go to System Settings > Privacy & Security,
