@@ -27,6 +27,7 @@
     "files": [
       "main.js",
       "node-compat.js",
+      "elevate.js",
       "dns-resolver.js",
       "company-signin.js",
       "preload.js",

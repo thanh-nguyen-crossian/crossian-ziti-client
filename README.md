@@ -31,7 +31,9 @@ out to the `ziti-edge-tunnel` binary that you install separately.
 - List enrolled identities with connected/disconnected status.
 - Connect/disconnect toggle per identity (runs/stops `ziti-edge-tunnel run`
   as an elevated background process via a native OS password prompt —
-  no password is ever typed into this app's own UI).
+  no password is ever typed into this app's own UI). On macOS this is the
+  system password dialog (`/usr/bin/osascript`), so Rosetta is not needed on
+  Apple Silicon; Linux uses `pkexec` through `sudo-prompt`.
 - External/OIDC identity login (`ziti-edge-tunnel ext-jwt-login`) via a
   button, for identities that require an external JWT signer.
 - Tray icon showing connected/disconnected state, plus a third amber

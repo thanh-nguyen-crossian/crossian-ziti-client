@@ -6,12 +6,11 @@ const { exec, execFile } = require('child_process');
 const net = require('net');
 const https = require('https');
 require('./node-compat');
-const sudo = require('sudo-prompt');
+const { elevate } = require('./elevate');
 const dnsResolver = require('./dns-resolver');
 const companySignin = require('./company-signin');
 
 const ZITI_BIN_NAME = 'ziti-edge-tunnel';
-const SUDO_OPTS = { name: 'Crossian Zero Trust Client' };
 // No leading '-': these names end up as argv values (-P, -i, add -i) and a
 // leading dash would be parsed as an option by the tunnel binary.
 const NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/;
@@ -64,7 +63,7 @@ let quitInProgress = false;
 const dnsManager = dnsResolver.createManager({
   getBin: () => (ZITI_BIN_PATH ? tryResolveRealPath(ZITI_BIN_PATH) : null),
   elevate: (cmd) => new Promise((resolve, reject) => {
-    sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
+    elevate(cmd, (error, stdout, stderr) => {
       if (error) {
         reject(new Error(stderr ? stderr.toString() : error.message));
       } else {
@@ -1309,7 +1308,7 @@ function connectIdentity(name) {
           })
           : '';
         const cmd = `umask 022; ${rootDirPrep}${guardLog}${guardPidFile}${openAndVerifyLogFd}${claimAndVerifyPidFd}${shQuote(realBinPath)} run -P ${shQuote(name)} ${src.flag} ${shQuote(src.target)} 1>&4 2>&4 3>&- 4>&- & echo ${pidVar} >&3; exec 3>&-; exec 4>&-`;
-        sudo.exec(cmd, SUDO_OPTS, async (error, stdout, stderr) => {
+        elevate(cmd, async (error, stdout, stderr) => {
           // This callback runs after the surrounding try/catch above has
           // already returned, so nothing out here catches a throw from its
           // own body (e.g. a rethrown EACCES from readPidFile inside
@@ -1362,7 +1361,7 @@ function disconnectIdentity(name) {
           return;
         }
         const cmd = `kill ${pid}`;
-        sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
+        elevate(cmd, (error, stdout, stderr) => {
           // This callback runs after the surrounding try/catch above has
           // already returned, so nothing out here catches a throw from its
           // own body (e.g. cleanupPidFile's unlinkSync racing a concurrent
@@ -1371,7 +1370,7 @@ function disconnectIdentity(name) {
           // disconnectIdentity promise settled neither way, hanging
           // forever with no visible error. Wrap the whole body and always
           // settle via reject/resolve, same pattern as connectIdentity's
-          // sudo.exec callback above.
+          // elevate callback above.
           try {
             if (error) {
               reject(new Error(stderr ? stderr.toString() : error.message));
@@ -1420,7 +1419,7 @@ function extJwtLogin(name) {
     }
     const idPath = identityPath(name);
     const cmd = `${shQuote(realBinPath)} ext-jwt-login -P ${shQuote(name)} -i ${shQuote(idPath)}`;
-    sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
+    elevate(cmd, (error, stdout, stderr) => {
       if (error) {
         reject(new Error(stderr ? stderr.toString() : error.message));
       } else {
@@ -1449,7 +1448,7 @@ async function removeIdentity(name) {
       dollar
     });
     await new Promise((resolve, reject) => {
-      sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
+      elevate(cmd, (error, stdout, stderr) => {
         if (error) {
           reject(new Error(stderr ? stderr.toString() : error.message));
         } else {
