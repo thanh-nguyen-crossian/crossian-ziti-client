@@ -29,11 +29,11 @@
   <section id="view-enroll" class="view hidden">
     <h2>Enroll a new identity</h2>
     <nav>
-      <button id="enroll-mode-jwt" class="tab active">JWT file</button>
-      <button id="enroll-mode-url" class="tab">Controller URL</button>
+      <button id="enroll-mode-company" class="tab active">Company network</button>
+      <button id="enroll-mode-jwt" class="tab">JWT file</button>
     </nav>
 
-    <div id="enroll-mode-jwt-view">
+    <div id="enroll-mode-jwt-view" class="hidden">
       <label>Identity name</label>
       <input id="enroll-name" type="text" placeholder="e.g. my-laptop">
 
@@ -50,18 +50,18 @@
       <p id="enroll-status"></p>
     </div>
 
-    <div id="enroll-mode-url-view" class="hidden">
+    <div id="enroll-mode-company-view">
       <label>Identity name</label>
-      <input id="enroll-url-name" type="text" placeholder="e.g. my-laptop">
+      <input id="enroll-company-name" type="text" value="nonprd">
 
       <label>Controller URL</label>
-      <input id="enroll-url-controller" type="text" placeholder="https://your-controller:1280">
+      <input id="enroll-company-controller" type="text" value="https://ziti.z.selless.pro:1280">
 
-      <label>Provider name (optional)</label>
-      <input id="enroll-url-provider" type="text" placeholder="e.g. my-ext-jwt-signer">
+      <label>Provider name</label>
+      <input id="enroll-company-provider" type="text" value="keycloak">
 
-      <button id="enroll-url-submit">Enroll</button>
-      <p id="enroll-url-status"></p>
+      <button id="enroll-company-submit">Sign in</button>
+      <p id="enroll-company-status"></p>
     </div>
   </section>
 
