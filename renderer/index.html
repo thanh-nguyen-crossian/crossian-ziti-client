@@ -28,20 +28,41 @@
 
   <section id="view-enroll" class="view hidden">
     <h2>Enroll a new identity</h2>
-    <label>Identity name</label>
-    <input id="enroll-name" type="text" placeholder="e.g. my-laptop">
+    <nav>
+      <button id="enroll-mode-jwt" class="tab active">JWT file</button>
+      <button id="enroll-mode-url" class="tab">Controller URL</button>
+    </nav>
 
-    <label>Enrollment token (.jwt file)</label>
-    <div class="row">
-      <input id="enroll-jwt-path" type="text" readonly placeholder="No file selected">
-      <button id="enroll-pick-file">Browse...</button>
+    <div id="enroll-mode-jwt-view">
+      <label>Identity name</label>
+      <input id="enroll-name" type="text" placeholder="e.g. my-laptop">
+
+      <label>Enrollment token (.jwt file)</label>
+      <div class="row">
+        <input id="enroll-jwt-path" type="text" readonly placeholder="No file selected">
+        <button id="enroll-pick-file">Browse...</button>
+      </div>
+
+      <label>Or paste the JWT token text</label>
+      <textarea id="enroll-jwt-text" rows="4" placeholder="Paste enrollment JWT here"></textarea>
+
+      <button id="enroll-submit">Enroll</button>
+      <p id="enroll-status"></p>
     </div>
 
-    <label>Or paste the JWT token text</label>
-    <textarea id="enroll-jwt-text" rows="4" placeholder="Paste enrollment JWT here"></textarea>
+    <div id="enroll-mode-url-view" class="hidden">
+      <label>Identity name</label>
+      <input id="enroll-url-name" type="text" placeholder="e.g. my-laptop">
 
-    <button id="enroll-submit">Enroll</button>
-    <p id="enroll-status"></p>
+      <label>Controller URL</label>
+      <input id="enroll-url-controller" type="text" placeholder="https://your-controller:1280">
+
+      <label>Provider name (optional)</label>
+      <input id="enroll-url-provider" type="text" placeholder="e.g. my-ext-jwt-signer">
+
+      <button id="enroll-url-submit">Enroll</button>
+      <p id="enroll-url-status"></p>
+    </div>
   </section>
 
   <section id="view-logs" class="view hidden">

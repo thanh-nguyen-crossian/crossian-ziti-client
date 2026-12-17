@@ -25,6 +25,8 @@ out to the `ziti-edge-tunnel` binary that you install separately.
 ## Features (v1)
 
 - Enroll a new identity from a `.jwt` enrollment token file or pasted token text.
+- Enroll a new identity via a controller URL (OIDC + certificate), for
+  networks using a 3rd-party IDP instead of a JWT enrollment token.
 - List enrolled identities with connected/disconnected status.
 - Connect/disconnect toggle per identity (runs/stops `ziti-edge-tunnel run`
   as an elevated background process via a native OS password prompt —
@@ -123,8 +125,46 @@ npm run dist        # build installers with electron-builder
    on that identity's row.
 8. Use the **Logs** tab to tail the tunnel's output for that identity.
 
+## Controller URL enrollment walkthrough
+
+For networks that enroll via a 3rd-party IDP (OIDC) instead of a `.jwt`
+enrollment token:
+
+1. Open the app, go to the **Enroll** tab, and switch to the
+   **Controller URL** mode.
+2. Enter a name for the identity.
+3. Enter the controller URL, e.g. `https://your-controller:1280`.
+4. Optionally enter the provider name (the ext JWT signer configured on the
+   controller); leave it blank if only one is configured server-side.
+5. Click **Enroll**. This runs
+   `ziti-edge-tunnel enroll -u <controllerURL> -i <identity> -E cert [-p <providerName>]`,
+   which performs OIDC discovery and itself opens your browser automatically
+   so you can complete sign-in (e.g. Google/Keycloak); the app does not
+   parse or open any URL for this enrollment method. The resulting
+   `identity.json` is stored under the same directory as JWT-based
+   enrollment (see step 5 above).
+   - With `-u` (no JWT), the controller's TLS certificate must be trusted by
+     the OS trust store — a controller using the default self-signed Ziti
+     PKI will fail enrollment this way. (JWT-based enrollment doesn't have
+     this requirement since the JWT itself carries trust info.)
+   - The CLI blocks until sign-in completes, the SDK's own ~60s timeout
+     fires, or (in some controller-version-mismatch edge cases) it can hang
+     until the app's own timeout kills it after 3 minutes.
+6. Go to the **Identities** tab and click **Connect**, same as for a
+   JWT-enrolled identity.
+
 ## Known limitations / Security model
 
+- **URL-based OIDC enrollment runs a shell command built from the
+  controller/IdP's own response.** The underlying `ziti-edge-tunnel` CLI
+  builds and runs a shell command (`system()`) to open the browser, using the
+  `authorization_endpoint` URL returned by the controller/IdP's own OIDC
+  discovery verbatim — a malicious or compromised controller/IdP could in
+  principle inject shell metacharacters into that command and execute code
+  as the invoking user. This is upstream (the `ziti-edge-tunnel` binary's
+  own) behavior that this app's code cannot filter or mitigate. This is
+  exactly why this enrollment path stays unprivileged (never moved to
+  `sudo.exec`).
 - **macOS elevation (`sudo-prompt`) same-user-to-root gap.** On macOS,
   `sudo-prompt`'s `MacCommand` writes the command it is asked to run into a
   script file inside an app bundle under `os.tmpdir()` (the user's own temp

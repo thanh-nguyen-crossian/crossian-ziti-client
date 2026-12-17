@@ -2,7 +2,7 @@ const { app, BrowserWindow, Tray, Menu, ipcMain, dialog, nativeImage, shell } = 
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { exec, execFile } = require('child_process');
+const { exec, execFile, spawn } = require('child_process');
 const sudo = require('sudo-prompt');
 
 const ZITI_BIN_NAME = 'ziti-edge-tunnel';
@@ -56,6 +56,73 @@ function validateIdentityName(name) {
     throw new Error('Invalid identity name. Only letters, numbers, dot, underscore and hyphen are allowed (max 64 characters).');
   }
   return name;
+}
+
+// Provider names (the `-p|--provider` value for URL-based enrollment) are
+// user-typed free text that ends up as a CLI argument, so they go through
+// this validator FIRST, same as validateIdentityName above. Reuses NAME_RE
+// directly rather than a second, near-identical regex: this value only
+// ever reaches spawn's argv array (never a shell string), so NAME_RE's
+// conservative charset is safe to reuse as-is here.
+function validateProviderName(name) {
+  if (typeof name !== 'string' || !NAME_RE.test(name)) {
+    throw new Error('Invalid provider name. Only letters, numbers, dot, underscore and hyphen are allowed (max 64 characters).');
+  }
+  return name;
+}
+
+// Validates a controller URL for `-u|--url` enrollment. Reuses
+// toHttpsUrlString's exact well-formed-https-URL check (see its own comment
+// further down this file) so this value is rejected outright before it is
+// ever interpolated into any command string, passed to spawn, or
+// round-tripped into UI state/logs, rather than inventing a second,
+// possibly-inconsistent URL check. Additionally rejects userinfo
+// (username/password), a query string, and a fragment: userinfo would leak
+// credentials into `ps` argv since this becomes a CLI argument, and the
+// underlying SDK silently skips enrollment entirely when a query string is
+// present (ziti_enroll.c's "TODO magic URL" path) — better to reject both
+// up front with a clear message than let that silent failure happen. The
+// fragment is rejected too, for consistency/simplicity.
+function validateControllerUrl(value) {
+  const url = toHttpsUrlString(value);
+  if (!url) {
+    throw new Error('Invalid controller URL. Must be a well-formed https:// URL.');
+  }
+  const parsed = new URL(url);
+  if (parsed.username || parsed.password) {
+    throw new Error('Invalid controller URL. Must not contain a username or password.');
+  }
+  if (parsed.search) {
+    throw new Error('Invalid controller URL. Must not contain a query string.');
+  }
+  if (parsed.hash) {
+    throw new Error('Invalid controller URL. Must not contain a fragment.');
+  }
+  // A bare trailing "?" or "#" with nothing after it leaves parsed.search /
+  // parsed.hash empty (so the checks above let it through), but the
+  // reconstructed URL string still contains the literal "?"/"#" character,
+  // and the underlying tlsuv URL parser treats ANY "?" presence (even with
+  // an empty query) as triggering the SDK's "TODO magic URL" silent-skip
+  // path. Check the raw input string directly rather than relying on the
+  // URL object's property emptiness.
+  if (value.includes('?') || value.includes('#')) {
+    throw new Error('Invalid controller URL. Must not contain a query string or fragment.');
+  }
+  // The checks above only catch userinfo as JS's URL parser sees it
+  // (parsed.username/parsed.password). The real tlsuv parser linked into
+  // ziti-edge-tunnel treats ANY "@" character ANYWHERE in the URL as
+  // introducing userinfo, differently from JS — e.g.
+  // "https://host:1280/a@evil.example:443/x" passes the checks above (JS
+  // parses "evil.example:443" as part of the path) but tlsuv actually
+  // parses "evil.example" as the host on port 443, so the CLI would enroll
+  // against a completely different host than this validator approved.
+  // Reject any literal "@" remaining in the NORMALIZED url string (not the
+  // raw input) — a harmless "https://@host" that JS normalizes away to
+  // "https://host/" still passes, only a surviving "@" rejects.
+  if (parsed.toString().includes('@')) {
+    throw new Error('Invalid controller URL. Must not contain an "@" character.');
+  }
+  return url;
 }
 
 // Builds `<dir>/<name><suffix>`, validating the name and then re-checking
@@ -501,6 +568,151 @@ function enrollIdentity(name, jwtPath) {
         // non-fatal: best-effort permission tightening
       }
       resolve(stdout);
+    });
+  });
+}
+
+// Second enrollment path: `-u <controllerURL> -E cert [-p <providerName>]`
+// instead of the plain JWT-file `-j <jwtPath>`. Unlike enrollIdentity above,
+// this triggers OIDC discovery on the ziti-edge-tunnel side: the CLI itself
+// blocks (uv_run) until sign-in completes, the SDK's own ~60s OIDC-accept
+// timeout fires, or (in some controller-version-mismatch edge cases) it can
+// hang until the app's own timeout kills it after 3 minutes — and it opens
+// its own browser tab (via `system("open ...")` on macOS / `xdg-open` on
+// Linux) — we never parse or open any URL for this flow. Still unprivileged
+// spawn, not sudo.exec: like plain JWT enrollment, this only writes an
+// identity file in the user's own identity dir and needs no root privilege
+// (root is only needed later to actually run the tunnel, see
+// connectIdentity). Still calls verifyBinaryIsRootOwned first and executes
+// its returned resolved path — this hardening is NOT, however, consistent
+// with every other binary invocation in this file: the existing plain-JWT
+// enrollIdentity above runs the unverified ZITI_BIN_PATH directly without
+// this check.
+function enrollIdentityWithUrl(name, controllerUrl, providerName) {
+  return new Promise((resolve, reject) => {
+    if (!ZITI_BIN_PATH) {
+      reject(new Error('ziti-edge-tunnel binary not found.'));
+      return;
+    }
+    let realBinPath;
+    try {
+      realBinPath = verifyBinaryIsRootOwned(ZITI_BIN_PATH);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const idPath = identityPath(name);
+    const args = ['enroll', '-u', controllerUrl, '-i', idPath, '-E', 'cert'];
+    if (providerName) {
+      args.push('-p', providerName);
+    }
+    // On Linux, the CLI runs `xdg-open "<url>" &`; if that cold-starts a
+    // browser process that inherits our stdio pipes, execFile's callback
+    // (which waits for those pipes to close, not just the direct child to
+    // exit) wouldn't fire until the inherited pipes close (i.e. until the
+    // browser itself exits) even though the CLI already exited cleanly and
+    // sign-in already succeeded. Use spawn + the child's own 'exit' event
+    // instead, which fires as soon as the direct child (the CLI) itself has
+    // terminated, regardless of whether its stdio descriptors are still
+    // held open by an inherited grandchild. No shell is used (array argv,
+    // same as execFile would have used).
+    const child = spawn(realBinPath, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    // Decode as text (not raw Buffer chunks) so a multi-byte UTF-8
+    // character split across two chunk boundaries isn't garbled.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    let stdout = '';
+    let stderr = '';
+    // Cap each accumulator at 64KB: if a backgrounded grandchild (e.g. a
+    // browser launched via xdg-open) inherits these pipes and keeps writing
+    // to them, the closure-captured strings would otherwise grow unbounded
+    // for the lifetime of that grandchild. The old execFile had a 1MB
+    // maxBuffer safety cap that spawn doesn't provide on its own.
+    const MAX_OUTPUT_LEN = 64 * 1024;
+    child.stdout.on('data', (chunk) => {
+      stdout = (stdout + chunk).slice(-MAX_OUTPUT_LEN);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr = (stderr + chunk).slice(-MAX_OUTPUT_LEN);
+    });
+    // Guard with an explicit timeout comfortably above the SDK's own
+    // internal 60s OIDC-accept timeout, since spawn has no built-in
+    // `timeout` option like execFile's; kill the child directly on expiry.
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, 180000);
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(new Error(stderr || stdout || err.message));
+    });
+    child.on('exit', (code, signal) => {
+      clearTimeout(timer);
+      // Drain and release the pipes without blocking: a still-running
+      // grandchild (e.g. a browser launched via xdg-open) may hold these
+      // open past our direct child's exit. resume() (not destroy()) lets
+      // them drain and get garbage collected without handing EPIPE/SIGPIPE
+      // to that still-running grandchild.
+      child.stdout.removeAllListeners('data');
+      child.stderr.removeAllListeners('data');
+      child.stdout.resume();
+      child.stderr.resume();
+      if (signal !== null) {
+        // The CLI creates idPath up front with O_EXCL and only unlinks it
+        // itself on a clean failure exit — any abnormal termination by
+        // signal (SIGKILL from our own timeout below, but also SIGSEGV,
+        // SIGABRT, SIGTERM, an external `kill -9`, the OS OOM killer, etc.)
+        // skips that cleanup, leaving an empty/partial identity file behind
+        // that would show up as a broken entry in the identity list and
+        // block any retry under the same name ("File exists" from the
+        // CLI's own O_EXCL open). A run that lived long enough to be
+        // killed always created the file itself via O_EXCL, so removing it
+        // here can't delete someone else's pre-existing file.
+        try {
+          fs.unlinkSync(idPath);
+        } catch (e) {
+          // best effort: e.g. ENOENT if somehow not present
+        }
+        if (timedOut && signal === 'SIGKILL') {
+          reject(new Error('Enrollment timed out after 3 minutes. Check the controller URL and that sign-in was completed in the browser.'));
+        } else {
+          reject(new Error(`ziti-edge-tunnel was terminated by signal ${signal}`));
+        }
+        return;
+      }
+      if (code !== 0) {
+        // Non-zero exit always means failure: the CLI itself unlinks the
+        // identity file and exits non-zero on failure. Exit 0, however,
+        // does NOT by itself guarantee a cert was actually enrolled (e.g. a
+        // nonexistent/incompatible `-p` provider, or no compatible
+        // ext-jwt-signer, makes the CLI silently fall back to writing a
+        // bootstrap-only config while still exiting 0) — that case is
+        // checked below by reading back idPath.
+        reject(new Error(stderr || stdout || `ziti-edge-tunnel exited with code ${code}`));
+        return;
+      }
+      let idRaw;
+      try {
+        idRaw = JSON.parse(fs.readFileSync(idPath, 'utf8'));
+      } catch (e) {
+        idRaw = null;
+      }
+      if (!idRaw || !idRaw.id || !idRaw.id.cert || !idRaw.id.key) {
+        try {
+          fs.unlinkSync(idPath);
+        } catch (e) {
+          // best effort cleanup of the bogus identity file
+        }
+        reject(new Error('Enrollment did not produce a certificate — check that the provider name is correct and the controller has a compatible OIDC signer configured.'));
+        return;
+      }
+      try {
+        fs.chmodSync(idPath, 0o600);
+      } catch (e) {
+        // non-fatal: best-effort permission tightening
+      }
+      resolve();
     });
   });
 }
@@ -1283,6 +1495,19 @@ ipcMain.handle('enroll-identity', async (event, { name, jwtPath, jwtText }) => {
     if (tempDir) {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
+  }
+});
+
+ipcMain.handle('enroll-identity-url', async (event, { name, controllerUrl, providerName }) => {
+  try {
+    validateIdentityName(name);
+    const url = validateControllerUrl(controllerUrl);
+    const provider = providerName ? validateProviderName(providerName) : null;
+    await enrollIdentityWithUrl(name, url, provider);
+    await refreshTray();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
   }
 });
 

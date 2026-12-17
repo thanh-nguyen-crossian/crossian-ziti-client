@@ -163,6 +163,59 @@ enrollSubmitBtn.addEventListener('click', async () => {
   }
 });
 
+const enrollModeJwtBtn = document.getElementById('enroll-mode-jwt');
+const enrollModeUrlBtn = document.getElementById('enroll-mode-url');
+const enrollModeJwtView = document.getElementById('enroll-mode-jwt-view');
+const enrollModeUrlView = document.getElementById('enroll-mode-url-view');
+
+function showEnrollMode(target) {
+  const jwtActive = target === enrollModeJwtView;
+  enrollModeJwtBtn.classList.toggle('active', jwtActive);
+  enrollModeUrlBtn.classList.toggle('active', !jwtActive);
+  enrollModeJwtView.classList.toggle('hidden', !jwtActive);
+  enrollModeUrlView.classList.toggle('hidden', jwtActive);
+}
+
+enrollModeJwtBtn.addEventListener('click', () => showEnrollMode(enrollModeJwtView));
+enrollModeUrlBtn.addEventListener('click', () => showEnrollMode(enrollModeUrlView));
+
+const enrollUrlNameEl = document.getElementById('enroll-url-name');
+const enrollUrlControllerEl = document.getElementById('enroll-url-controller');
+const enrollUrlProviderEl = document.getElementById('enroll-url-provider');
+const enrollUrlSubmitBtn = document.getElementById('enroll-url-submit');
+const enrollUrlStatusEl = document.getElementById('enroll-url-status');
+
+enrollUrlSubmitBtn.addEventListener('click', async () => {
+  const name = enrollUrlNameEl.value.trim();
+  const controllerUrl = enrollUrlControllerEl.value.trim();
+  const providerName = enrollUrlProviderEl.value.trim();
+  if (!name) {
+    enrollUrlStatusEl.textContent = 'Please enter an identity name.';
+    return;
+  }
+  if (!controllerUrl) {
+    enrollUrlStatusEl.textContent = 'Please enter a controller URL.';
+    return;
+  }
+  enrollUrlSubmitBtn.disabled = true;
+  enrollUrlStatusEl.textContent = 'Complete sign-in in the browser that opens...';
+  const result = await window.ztClient.enrollIdentityUrl({
+    name,
+    controllerUrl,
+    providerName: providerName || null
+  });
+  enrollUrlSubmitBtn.disabled = false;
+  if (result.ok) {
+    enrollUrlStatusEl.textContent = 'Enrolled successfully.';
+    enrollUrlNameEl.value = '';
+    enrollUrlControllerEl.value = '';
+    enrollUrlProviderEl.value = '';
+    refreshIdentities();
+  } else {
+    enrollUrlStatusEl.textContent = 'Error: ' + result.error;
+  }
+});
+
 const logsIdentityEl = document.getElementById('logs-identity');
 const logsOutputEl = document.getElementById('logs-output');
 let logsPollTimer = null;
