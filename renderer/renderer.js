@@ -58,11 +58,16 @@ async function refreshIdentities() {
     nameEl.className = 'identity-name';
     nameEl.textContent = identity.displayName;
     const statusEl = document.createElement('div');
+    // A company identity whose tunnel runs but reports it is not signed in
+    // yet is not connected: it shows as waiting for the browser sign-in.
+    const waitingForSignIn = identity.company && identity.running && identity.signedIn === false;
     const statusClass = identity.status === 'error'
       ? 'status-error'
-      : (identity.running ? 'status-connected' : 'status-disconnected');
+      : (identity.running && !waitingForSignIn ? 'status-connected' : 'status-disconnected');
     statusEl.className = 'identity-status ' + statusClass;
-    statusEl.textContent = identity.status === 'error' ? 'Unknown (error)' : (identity.running ? 'Connected' : 'Disconnected');
+    statusEl.textContent = identity.status === 'error'
+      ? 'Unknown (error)'
+      : (waitingForSignIn ? 'Waiting for sign-in' : (identity.running ? 'Connected' : 'Disconnected'));
     info.appendChild(nameEl);
     info.appendChild(statusEl);
 
@@ -84,7 +89,7 @@ async function refreshIdentities() {
     });
 
     const extLoginBtn = document.createElement('button');
-    extLoginBtn.textContent = 'Ext JWT Login';
+    extLoginBtn.textContent = identity.company ? 'Sign in' : 'Ext JWT Login';
     extLoginBtn.disabled = !identity.running;
     extLoginBtn.title = identity.running ? '' : 'Connect this identity first';
     extLoginBtn.addEventListener('click', async () => {
@@ -163,56 +168,54 @@ enrollSubmitBtn.addEventListener('click', async () => {
   }
 });
 
+const enrollModeCompanyBtn = document.getElementById('enroll-mode-company');
 const enrollModeJwtBtn = document.getElementById('enroll-mode-jwt');
-const enrollModeUrlBtn = document.getElementById('enroll-mode-url');
+const enrollModeCompanyView = document.getElementById('enroll-mode-company-view');
 const enrollModeJwtView = document.getElementById('enroll-mode-jwt-view');
-const enrollModeUrlView = document.getElementById('enroll-mode-url-view');
 
 function showEnrollMode(target) {
-  const jwtActive = target === enrollModeJwtView;
-  enrollModeJwtBtn.classList.toggle('active', jwtActive);
-  enrollModeUrlBtn.classList.toggle('active', !jwtActive);
-  enrollModeJwtView.classList.toggle('hidden', !jwtActive);
-  enrollModeUrlView.classList.toggle('hidden', jwtActive);
+  const companyActive = target === enrollModeCompanyView;
+  enrollModeCompanyBtn.classList.toggle('active', companyActive);
+  enrollModeJwtBtn.classList.toggle('active', !companyActive);
+  enrollModeCompanyView.classList.toggle('hidden', !companyActive);
+  enrollModeJwtView.classList.toggle('hidden', companyActive);
 }
 
+enrollModeCompanyBtn.addEventListener('click', () => showEnrollMode(enrollModeCompanyView));
 enrollModeJwtBtn.addEventListener('click', () => showEnrollMode(enrollModeJwtView));
-enrollModeUrlBtn.addEventListener('click', () => showEnrollMode(enrollModeUrlView));
 
-const enrollUrlNameEl = document.getElementById('enroll-url-name');
-const enrollUrlControllerEl = document.getElementById('enroll-url-controller');
-const enrollUrlProviderEl = document.getElementById('enroll-url-provider');
-const enrollUrlSubmitBtn = document.getElementById('enroll-url-submit');
-const enrollUrlStatusEl = document.getElementById('enroll-url-status');
+const enrollCompanyNameEl = document.getElementById('enroll-company-name');
+const enrollCompanyControllerEl = document.getElementById('enroll-company-controller');
+const enrollCompanyProviderEl = document.getElementById('enroll-company-provider');
+const enrollCompanySubmitBtn = document.getElementById('enroll-company-submit');
+const enrollCompanyStatusEl = document.getElementById('enroll-company-status');
 
-enrollUrlSubmitBtn.addEventListener('click', async () => {
-  const name = enrollUrlNameEl.value.trim();
-  const controllerUrl = enrollUrlControllerEl.value.trim();
-  const providerName = enrollUrlProviderEl.value.trim();
+enrollCompanySubmitBtn.addEventListener('click', async () => {
+  const name = enrollCompanyNameEl.value.trim();
+  const controllerUrl = enrollCompanyControllerEl.value.trim();
+  const providerName = enrollCompanyProviderEl.value.trim();
   if (!name) {
-    enrollUrlStatusEl.textContent = 'Please enter an identity name.';
+    enrollCompanyStatusEl.textContent = 'Please enter an identity name.';
     return;
   }
   if (!controllerUrl) {
-    enrollUrlStatusEl.textContent = 'Please enter a controller URL.';
+    enrollCompanyStatusEl.textContent = 'Please enter a controller URL.';
     return;
   }
-  enrollUrlSubmitBtn.disabled = true;
-  enrollUrlStatusEl.textContent = 'Complete sign-in in the browser that opens...';
-  const result = await window.ztClient.enrollIdentityUrl({
+  enrollCompanySubmitBtn.disabled = true;
+  enrollCompanyStatusEl.textContent = 'Starting the tunnel (your password is asked once), then complete sign-in in the browser that opens...';
+  const result = await window.ztClient.enrollCompany({
     name,
     controllerUrl,
     providerName: providerName || null
   });
-  enrollUrlSubmitBtn.disabled = false;
+  enrollCompanySubmitBtn.disabled = false;
   if (result.ok) {
-    enrollUrlStatusEl.textContent = 'Enrolled successfully.';
-    enrollUrlNameEl.value = '';
-    enrollUrlControllerEl.value = '';
-    enrollUrlProviderEl.value = '';
+    enrollCompanyStatusEl.textContent = 'Signed in.';
     refreshIdentities();
   } else {
-    enrollUrlStatusEl.textContent = 'Error: ' + result.error;
+    enrollCompanyStatusEl.textContent = 'Error: ' + result.error;
+    refreshIdentities();
   }
 });
 
