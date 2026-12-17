@@ -25,8 +25,9 @@ out to the `ziti-edge-tunnel` binary that you install separately.
 ## Features (v1)
 
 - Enroll a new identity from a `.jwt` enrollment token file or pasted token text.
-- Enroll a new identity via a controller URL (OIDC + certificate), for
-  networks using a 3rd-party IDP instead of a JWT enrollment token.
+- Sign in to the company network (default): the controller signs people in
+  with an external JWT signer (Keycloak, with Google behind it), so there is
+  no enrollment token and no certificate.
 - List enrolled identities with connected/disconnected status.
 - Connect/disconnect toggle per identity (runs/stops `ziti-edge-tunnel run`
   as an elevated background process via a native OS password prompt —
@@ -160,46 +161,58 @@ npm run dist        # build installers with electron-builder
    on that identity's row.
 8. Use the **Logs** tab to tail the tunnel's output for that identity.
 
-## Controller URL enrollment walkthrough
+## Company network sign-in walkthrough
 
-For networks that enroll via a 3rd-party IDP (OIDC) instead of a `.jwt`
-enrollment token:
+This is the default on the **Enroll** tab. It follows the same flow as the
+official `czt` script: one tunnel runs for the identity, the sign-in is
+requested from that tunnel, and the browser page it returns is opened for you.
 
-1. Open the app, go to the **Enroll** tab, and switch to the
-   **Controller URL** mode.
-2. Enter a name for the identity.
-3. Enter the controller URL, e.g. `https://your-controller:1280`.
-4. Optionally enter the provider name (the ext JWT signer configured on the
-   controller); leave it blank if only one is configured server-side.
-5. Click **Enroll**. This runs
-   `ziti-edge-tunnel enroll -u <controllerURL> -i <identity> -E cert [-p <providerName>]`,
-   which performs OIDC discovery and itself opens your browser automatically
-   so you can complete sign-in (e.g. Google/Keycloak); the app does not
-   parse or open any URL for this enrollment method. The resulting
-   `identity.json` is stored under the same directory as JWT-based
-   enrollment (see step 5 above).
-   - With `-u` (no JWT), the controller's TLS certificate must be trusted by
-     the OS trust store — a controller using the default self-signed Ziti
-     PKI will fail enrollment this way. (JWT-based enrollment doesn't have
-     this requirement since the JWT itself carries trust info.)
-   - The CLI blocks until sign-in completes, the SDK's own ~60s timeout
-     fires, or (in some controller-version-mismatch edge cases) it can hang
-     until the app's own timeout kills it after 3 minutes.
-6. Go to the **Identities** tab and click **Connect**, same as for a
-   JWT-enrolled identity.
+Before you start:
+
+- Stop any other tunnel on this Mac first: the old system tunnel (the launchd
+  service `io.openziti.edge-tunnel`, for example
+  `sudo launchctl bootout system/io.openziti.edge-tunnel`), `czt`
+  (`sudo czt off`), and Ziti Desktop Edge. They all use the same address range
+  (`100.64.0.0/10`), so two tunnels running at once break each other.
+- Your user must be in the `ziti` group (the app talks to the tunnel's control
+  socket as you, not as root).
+
+Steps:
+
+1. Open the app, go to the **Enroll** tab (the **Company network** mode is
+   selected).
+2. Leave the defaults: identity name `nonprd`, controller URL
+   `https://ziti.z.selless.pro:1280`, provider `keycloak`. They can be edited;
+   the controller URL and provider name are validated before anything runs.
+3. Click **Sign in**. Your OS asks for your administrator password once, to
+   start the tunnel (`ziti-edge-tunnel run -P <name> -I <dir>`).
+4. Your browser opens the sign-in page: choose Google and your crossian.com
+   account. If you already had a Ziti identity, the Authentication failed page
+   may show once; the app then signs in to the existing identity and opens the
+   page again.
+5. The app shows **Signed in.** and the identity is listed as **Connected**
+   once the tunnel reports it signed in (it shows **Waiting for sign-in**
+   until then). Click **Sign in** on the identity row if the browser page was
+   closed too early.
+
+After a restart, click **Connect** on the identity: the tunnel is started again
+and the app asks for a new browser sign-in (`ext-jwt-login`), retrying for up to
+30 seconds while the tunnel is still reading the sign-in providers from the
+controller. A tunnel that is already signed in is never asked to sign in again,
+because v1.22.1 drops the session when it is.
+
+The identity lives in its own folder, `company/<name>/` next to `identities/`
+(`~/Library/Application Support/crossian-zt-client/` on macOS,
+`~/.config/crossian-zt-client/` on Linux). The tunnel writes `<name>.json` there
+itself, because `add` only works on a tunnel started with an identity directory.
 
 ## Known limitations / Security model
 
-- **URL-based OIDC enrollment runs a shell command built from the
-  controller/IdP's own response.** The underlying `ziti-edge-tunnel` CLI
-  builds and runs a shell command (`system()`) to open the browser, using the
-  `authorization_endpoint` URL returned by the controller/IdP's own OIDC
-  discovery verbatim — a malicious or compromised controller/IdP could in
-  principle inject shell metacharacters into that command and execute code
-  as the invoking user. This is upstream (the `ziti-edge-tunnel` binary's
-  own) behavior that this app's code cannot filter or mitigate. This is
-  exactly why this enrollment path stays unprivileged (never moved to
-  `sudo.exec`).
+- **Company network sign-in opens only a validated URL.** The sign-in page
+  address comes from the tunnel's reply to `add`/`ext-jwt-login`; the app
+  accepts only a well-formed `https:` URL and opens it with Electron's
+  `shell.openExternal`. The CLI's own `enroll -u` (which builds a shell command
+  from the IdP's URL) is not used.
 - **macOS elevation (`sudo-prompt`) same-user-to-root gap.** On macOS,
   `sudo-prompt`'s `MacCommand` writes the command it is asked to run into a
   script file inside an app bundle under `os.tmpdir()` (the user's own temp
