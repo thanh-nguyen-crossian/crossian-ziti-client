@@ -26,6 +26,7 @@
     "productName": "Crossian Zero Trust Client",
     "files": [
       "main.js",
+      "dns-resolver.js",
       "preload.js",
       "renderer/**/*",
       "build/*.png",

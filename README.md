@@ -40,6 +40,27 @@ out to the `ziti-edge-tunnel` binary that you install separately.
 - Remove/forget an identity (deletes its local `identity.json`; does not
   call any Ziti API to unenroll).
 
+## Automatic DNS on macOS
+
+On macOS `ziti-edge-tunnel run` does not configure system DNS, so intercepted
+hostnames would not resolve. While at least one identity is connected, the app
+reads each tunnel's `tunnel_status` and keeps one `/etc/resolver/<name>` file
+per intercepted hostname (`*.x.y` becomes `x.y`) pointing at the tunnel's DNS
+server (`nameserver <IpInfo.DNS>`, accepted only inside `100.64.0.0/10`).
+
+- Every managed file starts with the line `# managed by crossian-zt-client`.
+  The app only ever creates, rewrites or deletes files carrying that marker;
+  an existing `/etc/resolver/<name>` without it (hand-made or from another VPN)
+  is left alone and logged as skipped.
+- All changes of one sync are applied in a single elevated command, so you get
+  one password prompt per change set and none when nothing changed.
+- Managed files are removed when the last identity disconnects and when you
+  quit the app (not when you choose "Quit (leave running)", so the running
+  tunnels keep resolving).
+- The managed names, skipped names and any DNS error are shown at the top of
+  the Logs tab.
+- Linux is unchanged.
+
 ## Prerequisites
 
 - Node.js and npm.

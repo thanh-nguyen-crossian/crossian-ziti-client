@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const { exec, execFile, spawn } = require('child_process');
 const sudo = require('sudo-prompt');
+const dnsResolver = require('./dns-resolver');
 
 const ZITI_BIN_NAME = 'ziti-edge-tunnel';
 const SUDO_OPTS = { name: 'Crossian Zero Trust Client' };
@@ -45,6 +46,52 @@ let mainWindow = null;
 let tray = null;
 let forceQuit = false;
 let quitInProgress = false;
+
+// macOS-only automatic /etc/resolver management for the names the connected
+// tunnels intercept (see dns-resolver.js). Elevation goes through the same
+// sudo-prompt call the connect/disconnect flows use.
+const dnsManager = dnsResolver.createManager({
+  getBin: () => (ZITI_BIN_PATH ? tryResolveRealPath(ZITI_BIN_PATH) : null),
+  elevate: (cmd) => new Promise((resolve, reject) => {
+    sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
+      if (error) {
+        reject(new Error(stderr ? stderr.toString() : error.message));
+      } else {
+        resolve();
+      }
+    });
+  }),
+  quote: (value) => shQuote(value),
+  log: (message) => console.log(`[dns] ${message}`)
+});
+
+// Explicit user actions (connect/disconnect) re-sync DNS with force=true so
+// a change set that was previously cancelled at the password prompt is
+// retried. Callers do not await it (a password prompt must not stall the
+// UI response) and it never throws: DNS problems must not fail
+// connect/disconnect.
+async function syncDnsAfterAction() {
+  try {
+    await dnsManager.sync(await listIdentities(), true);
+  } catch (e) {
+    console.error('[dns] sync failed:', e);
+  }
+}
+
+// On quit, managed resolver files are removed only when no tunnel is left
+// running (so "Quit (leave running)" keeps DNS working for the tunnels that
+// keep running). Never blocks quitting.
+async function cleanupDnsOnQuit() {
+  try {
+    const identities = await listIdentities();
+    if (identities.some((i) => i.running || i.status === 'error')) {
+      return;
+    }
+    await dnsManager.cleanup();
+  } catch (e) {
+    console.error('[dns] cleanup on quit failed:', e);
+  }
+}
 
 // Identity names are free text from the renderer (and, for listIdentities,
 // derived from filenames on disk). They are used to build file paths and
@@ -1173,6 +1220,9 @@ async function refreshTray() {
   if (!tray) return;
   try {
     const identities = await listIdentities();
+    // Not awaited: a password prompt for a DNS change must not stall the
+    // tray refresh. dnsManager drops overlapping calls and never rejects.
+    dnsManager.sync(identities, false).catch((e) => console.error('[dns] sync failed:', e));
     const anyConnected = identities.some((i) => i.running);
     if (anyConnected) {
       // A confirmed running identity is real signal and must not be masked
@@ -1298,6 +1348,7 @@ async function handleQuitRequestInner() {
   // dialogs). Fold it into the same "running tunnels" confirmation below.
   const errored = identities.filter((i) => i.status === 'error' && !i.running);
   if (running.length === 0 && errored.length === 0) {
+    await cleanupDnsOnQuit();
     forceQuit = true;
     app.quit();
     return;
@@ -1416,6 +1467,7 @@ async function handleQuitRequestInner() {
       }
     }
   }
+  await cleanupDnsOnQuit();
   forceQuit = true;
   app.quit();
 }
@@ -1515,6 +1567,7 @@ ipcMain.handle('connect-identity', async (event, name) => {
   try {
     validateIdentityName(name);
     await connectIdentity(name);
+    syncDnsAfterAction();
     await refreshTray();
     return { ok: true };
   } catch (err) {
@@ -1526,6 +1579,7 @@ ipcMain.handle('disconnect-identity', async (event, name) => {
   try {
     validateIdentityName(name);
     await disconnectIdentity(name);
+    syncDnsAfterAction();
     await refreshTray();
     return { ok: true };
   } catch (err) {
@@ -1561,7 +1615,7 @@ ipcMain.handle('remove-identity', async (event, name) => {
 ipcMain.handle('read-logs', async (event, name) => {
   try {
     validateIdentityName(name);
-    return { ok: true, text: readLogTail(name) };
+    return { ok: true, text: dnsManager.summary() + readLogTail(name) };
   } catch (err) {
     return { ok: false, error: err.message };
   }
