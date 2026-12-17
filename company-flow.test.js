@@ -1,5 +1,5 @@
 // Run with: node company-flow.test.js
-// Loads main.js with electron and sudo-prompt stubbed and HOME pointed at a
+// Loads main.js with electron and the elevate module stubbed and HOME pointed at a
 // temp directory: no tunnel, no elevation, no browser, no network.
 const assert = require('assert');
 const fs = require('fs');
@@ -13,7 +13,7 @@ const noop = () => {};
 const opened = [];
 const elevated = [];
 const stubs = {
-  'sudo-prompt': { exec: (cmd, opts, cb) => { elevated.push(cmd); cb(null, '', ''); } },
+  './elevate': { elevate: (cmd, cb) => { elevated.push(cmd); cb(null, '', ''); } },
   electron: {
     app: new Proxy({}, { get: (t, k) => (k === 'whenReady' ? () => new Promise(() => {}) : noop) }),
     BrowserWindow: noop, Tray: noop, Menu: noop, ipcMain: { handle: noop }, dialog: {}, nativeImage: {},
