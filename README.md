@@ -59,6 +59,20 @@ server (`nameserver <IpInfo.DNS>`, accepted only inside `100.64.0.0/10`).
   tunnels keep resolving).
 - The managed names, skipped names and any DNS error are shown at the top of
   the Logs tab.
+- Wildcards (`*.x.y.z`) are only mapped when the parent has at least three
+  labels, so `*.com` or `*.amazonaws.com` never become resolver files. File
+  names are compared case-insensitively (as macOS does): an existing file that
+  differs only in case is treated as not managed.
+- A change set that cannot be applied (cancelled prompt, or a file that turned
+  out not to be ours) is not retried by the background poll; connecting or
+  disconnecting retries it.
+- On app start, if none of this app's tunnels is running, leftover managed
+  files from a crash are removed (one prompt, only if any exist).
+- Requirement: reading `tunnel_status -P <name>` needs access to the tunnel's
+  IPC socket, so your user must be in the `ziti` group (otherwise the Logs tab
+  shows a DNS error and nothing is changed).
+- With two identities connected, only one tunnel interface owns `100.64.0.2`;
+  names are pointed at the first tunnel's DNS server that reports them.
 - Linux is unchanged.
 
 ## Prerequisites

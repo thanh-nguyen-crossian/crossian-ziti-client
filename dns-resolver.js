@@ -20,13 +20,14 @@ const MAX_FILE_BYTES = 4096;
 // trailing hyphen, at least one dot, 253 chars total. Every name must pass
 // this BEFORE it can become a path under /etc/resolver or part of a command.
 const LABEL_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
-const IPV4_RE = /^\d+\.\d+\.\d+\.\d+$/;
+const NUMERIC_RE = /^[0-9.]+$/;
+const MIN_WILDCARD_PARENT_LABELS = 3;
 
 function isValidDnsName(name) {
   if (typeof name !== 'string' || name.length === 0 || name.length > 253) {
     return false;
   }
-  if (IPV4_RE.test(name)) {
+  if (NUMERIC_RE.test(name)) {
     return false;
   }
   const labels = name.split('.');
@@ -37,7 +38,10 @@ function isValidDnsName(name) {
 }
 
 // Maps a service HostName to its resolver file name: lowercased, exact host
-// as is, "*.x.y" -> "x.y". Returns null if the result is not a valid name.
+// as is, "*.x.y" -> "x.y". A wildcard's parent needs at least three labels,
+// so "*.com" or "*.amazonaws.com" never become resolver files (the tunnel
+// refuses names it has no upstream for, which would break all resolution
+// under that suffix). Returns null if the result is not a valid name.
 function resolverNameFor(hostName) {
   if (typeof hostName !== 'string') {
     return null;
@@ -45,6 +49,9 @@ function resolverNameFor(hostName) {
   let host = hostName.trim().toLowerCase();
   if (host.startsWith('*.')) {
     host = host.slice(2);
+    if (host.split('.').length < MIN_WILDCARD_PARENT_LABELS) {
+      return null;
+    }
   }
   return isValidDnsName(host) ? host : null;
 }
@@ -131,8 +138,13 @@ function isManagedContent(content) {
   return typeof content === 'string' && content.split('\n', 1)[0] === MARKER;
 }
 
-// Reads /etc/resolver as the unprivileged user. Throws if the directory is a
-// symlink or not a directory. Entries: name -> { symlink, managed, content }.
+// Reads the resolver dir as the unprivileged user. Throws if the directory
+// is a symlink or not a directory. macOS filesystems are case-insensitive, so
+// entries are keyed by LOWERCASE name (desired names are lowercase) and keep
+// the real on-disk name in realName. A case-variant of a desired name (real
+// name differs from the key) or two entries colliding on one key is never
+// treated as managed. An unreadable entry is unmanaged too.
+// Entries: key -> { realName, symlink, managed, content }.
 function inspectResolverDir(dir = RESOLVER_DIR) {
   let st;
   try {
@@ -147,19 +159,28 @@ function inspectResolverDir(dir = RESOLVER_DIR) {
     throw new Error(`Refusing to manage DNS: ${dir} is a symlink or not a directory.`);
   }
   const entries = new Map();
-  for (const name of fs.readdirSync(dir)) {
-    const p = path.join(dir, name);
-    const est = fs.lstatSync(p);
-    if (est.isSymbolicLink()) {
-      entries.set(name, { symlink: true, managed: false, content: '' });
-      continue;
+  for (const realName of fs.readdirSync(dir)) {
+    const key = realName.toLowerCase();
+    let entry = { realName, symlink: false, managed: false, content: '' };
+    try {
+      const p = path.join(dir, realName);
+      const est = fs.lstatSync(p);
+      if (est.isSymbolicLink()) {
+        entry.symlink = true;
+      } else if (est.isFile() && est.size <= MAX_FILE_BYTES) {
+        const content = fs.readFileSync(p, 'utf8');
+        entry = { realName, symlink: false, managed: isManagedContent(content), content };
+      }
+    } catch (e) {
+      // unreadable or vanished entry: stays unmanaged
     }
-    if (!est.isFile() || est.size > MAX_FILE_BYTES) {
-      entries.set(name, { symlink: false, managed: false, content: '' });
-      continue;
+    if (entries.has(key) || realName !== key) {
+      entry.managed = false;
     }
-    const content = fs.readFileSync(p, 'utf8');
-    entries.set(name, { symlink: false, managed: isManagedContent(content), content });
+    if (entries.has(key)) {
+      entries.get(key).managed = false;
+    }
+    entries.set(key, entries.has(key) ? entries.get(key) : entry);
   }
   return { exists: true, entries };
 }
@@ -175,7 +196,7 @@ function planChanges(desired, inspected) {
     const existing = inspected.entries.get(name);
     if (!existing) {
       writes.push({ name, nameserver: ns });
-    } else if (!existing.managed) {
+    } else if (!existing.managed || existing.realName !== name) {
       skipped.push(name);
     } else if (existing.content !== renderFile(ns)) {
       writes.push({ name, nameserver: ns });
@@ -183,7 +204,7 @@ function planChanges(desired, inspected) {
   }
   for (const [name, entry] of [...inspected.entries].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     if (entry.managed && !desired.has(name)) {
-      if (isValidDnsName(name)) {
+      if (entry.realName === name && isValidDnsName(name)) {
         removes.push(name);
       } else {
         skipped.push(name);
@@ -195,11 +216,13 @@ function planChanges(desired, inspected) {
 
 // Builds the ONE elevated command for a change set. quote is the caller's
 // shQuote. Every name/nameserver is re-validated here, so nothing that fails
-// the strict checks can ever reach the command line. Targets are checked for
+// the strict checks can ever reach the command line. A file that turns out
+// to be unmanaged at execution time is skipped, but the command then exits 2
+// so the caller records the change set as failed and never re-prompts for it. Targets are checked for
 // being symlinks before anything is touched, and every rewrite/removal
 // re-checks the marker as root, so a file that changed (or was taken over by
 // another tool) after the unprivileged inspection is left alone.
-function buildCommand(plan, quote) {
+function buildCommand(plan, quote, dir = RESOLVER_DIR) {
   for (const w of plan.writes) {
     if (!isValidDnsName(w.name) || !validateNameserver(w.nameserver)) {
       throw new Error('Refusing to build DNS command: invalid name or nameserver.');
@@ -212,8 +235,9 @@ function buildCommand(plan, quote) {
   }
   const parts = [
     'umask 022',
-    `D=${quote(RESOLVER_DIR)}`,
+    `D=${quote(dir)}`,
     `M=${quote(MARKER)}`,
+    'RC=0',
     '[ -L "$D" ] && { echo "/etc/resolver is a symlink" >&2; exit 1; }'
   ];
   if (plan.writes.length > 0) {
@@ -228,7 +252,7 @@ function buildCommand(plan, quote) {
   parts.push(
     'zt_chk() { [ -L "$D/$1" ] && { echo "$1 is a symlink" >&2; exit 1; }; return 0; }',
     'zt_ours() { [ -f "$D/$1" ] && head -n 1 "$D/$1" | grep -qxF "$M"; }',
-    'zt_w() { if [ -e "$D/$1" ] && ! zt_ours "$1"; then echo "$1 not managed, skipped" >&2; return 0; fi; ' +
+    'zt_w() { if [ -e "$D/$1" ] && ! zt_ours "$1"; then echo "$1 not managed, skipped" >&2; RC=2; return 0; fi; ' +
       'printf \'%s\\n\' "$M" "nameserver $2" > "$D/$1" || exit 1; chown root:wheel "$D/$1" && chmod 0644 "$D/$1" || exit 1; }',
     'zt_r() { if zt_ours "$1"; then rm -f "$D/$1" || exit 1; fi; }'
   );
@@ -244,6 +268,7 @@ function buildCommand(plan, quote) {
   for (const name of plan.removes) {
     parts.push(`zt_r ${quote(name)}`);
   }
+  parts.push('exit "$RC"');
   return parts.join('; ');
 }
 
@@ -252,14 +277,18 @@ function buildCommand(plan, quote) {
 //   elevate(cmd)        Promise; runs cmd as root via the app's sudo-prompt
 //   quote(value)        shQuote
 //   log(message)        logging sink
+//   resolverDir         optional override of /etc/resolver (tests only)
 function createManager(deps) {
   const { getBin, elevate, quote } = deps;
+  const resolverDir = deps.resolverDir || RESOLVER_DIR;
   const log = deps.log || (() => {});
   let names = [];
   let skipped = [];
   let error = null;
   let failedSig = null;
-  let current = null;
+  let tail = Promise.resolve();
+  let pending = 0;
+  const loggedSkips = new Set();
 
   function fetchStatus(identityName) {
     return new Promise((resolve, reject) => {
@@ -304,74 +333,79 @@ function createManager(deps) {
   }
 
   async function apply(desired, force) {
-    const inspected = inspectResolverDir();
+    const inspected = inspectResolverDir(resolverDir);
     const plan = planChanges(desired, inspected);
     for (const name of plan.skipped) {
-      log(`${name} skipped, not managed`);
+      if (!loggedSkips.has(name)) {
+        loggedSkips.add(name);
+        log(`${name} skipped, not managed`);
+      }
     }
     skipped = plan.skipped.filter((n) => desired.has(n));
     if (plan.writes.length > 0 || plan.removes.length > 0) {
       const sig = JSON.stringify(plan);
       if (sig === failedSig && !force) {
-        return;
+        return false;
       }
-      const cmd = buildCommand(plan, quote);
+      const cmd = buildCommand(plan, quote, resolverDir);
       try {
         await elevate(cmd);
       } catch (e) {
         failedSig = sig;
-        throw new Error(`Could not update ${RESOLVER_DIR}: ${e.message}`);
+        throw new Error(`Could not update ${resolverDir}: ${e.message}`);
       }
       failedSig = null;
       log(`applied: ${plan.writes.length} written, ${plan.removes.length} removed`);
     }
     names = [...desired.keys()].filter((n) => !skipped.includes(n)).sort();
+    return true;
   }
 
-  // Runs fn serialised: a poll-triggered sync that arrives while another
-  // call is still in flight (e.g. waiting on the password prompt) is dropped
-  // rather than queued, so prompts can't pile up.
+  // Runs fn serialised. A background call (wait=false) that arrives while
+  // another call is pending (e.g. waiting on the password prompt) is dropped
+  // so prompts can't pile up; an explicit call (wait=true) is queued to run
+  // right after whatever is in flight.
   function guarded(fn, wait) {
-    if (current && !wait) {
+    if (pending > 0 && !wait) {
       return Promise.resolve();
     }
-    const run = async () => {
-      if (current) {
-        await current.catch(() => {});
-      }
-      const p = fn();
-      current = p;
-      try {
-        await p;
-      } finally {
-        if (current === p) {
-          current = null;
-        }
-      }
-    };
-    return run();
+    pending += 1;
+    const p = tail.then(fn);
+    tail = p.catch(() => {});
+    return p.finally(() => {
+      pending -= 1;
+    });
   }
 
-  // identities: listIdentities() result. force: retry a change set that was
-  // previously refused/cancelled (explicit user actions pass true).
+  // identities: listIdentities() result, or a function returning it (called
+  // when the call actually runs, so a queued call sees fresh state). force:
+  // an explicit user action; it is queued instead of dropped and retries a
+  // change set that was previously refused/cancelled.
   function sync(identities, force) {
     if (process.platform !== 'darwin') {
       return Promise.resolve();
     }
     return guarded(async () => {
-      const runningNames = identities.filter((i) => i.running).map((i) => i.name);
-      if (runningNames.length === 0 && !force && names.length === 0) {
-        return;
-      }
       try {
+        const list = typeof identities === 'function' ? await identities() : identities;
+        // An identity of unknown state may still be running: never remove
+        // anything while one exists (same guard as the quit path).
+        if (list.some((i) => i.status === 'error')) {
+          return;
+        }
+        const runningNames = list.filter((i) => i.running).map((i) => i.name);
+        if (runningNames.length === 0 && !force && names.length === 0) {
+          return;
+        }
         const desired = runningNames.length === 0 ? new Map() : await collectDesired(runningNames);
-        await apply(desired, force);
-        error = null;
+        if (await apply(desired, force)) {
+          error = null;
+        }
       } catch (e) {
         error = e.message;
         log(`sync failed: ${e.message}`);
       }
-    }, false);
+    }, !!force);
   }
 
   // Removes every managed file (quit path). Waits for an in-flight sync.
@@ -381,9 +415,10 @@ function createManager(deps) {
     }
     return guarded(async () => {
       try {
-        await apply(new Map(), true);
-        names = [];
-        error = null;
+        if (await apply(new Map(), true)) {
+          names = [];
+          error = null;
+        }
       } catch (e) {
         error = e.message;
         log(`cleanup failed: ${e.message}`);

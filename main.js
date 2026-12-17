@@ -72,10 +72,17 @@ const dnsManager = dnsResolver.createManager({
 // connect/disconnect.
 async function syncDnsAfterAction() {
   try {
-    await dnsManager.sync(await listIdentities(), true);
+    await dnsManager.sync(listIdentities, true);
   } catch (e) {
     console.error('[dns] sync failed:', e);
   }
+}
+
+// On start, no tunnel of this app running means any marked resolver files
+// are leftovers of a crash and could shadow other resolvers (e.g. Pritunl's
+// int.selless.* entries); remove them (one prompt only if any exist).
+async function sweepDnsOnStart() {
+  await cleanupDnsOnQuit();
 }
 
 // On quit, managed resolver files are removed only when no tunnel is left
@@ -1476,6 +1483,7 @@ app.whenReady().then(async () => {
   ZITI_BIN_PATH = await resolveZitiBin();
   createWindow();
   createTray();
+  sweepDnsOnStart();
 });
 
 app.on('window-all-closed', (event) => {
