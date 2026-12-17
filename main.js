@@ -4,13 +4,16 @@ const fs = require('fs');
 const os = require('os');
 const { exec, execFile } = require('child_process');
 const net = require('net');
+const https = require('https');
 const sudo = require('sudo-prompt');
 const dnsResolver = require('./dns-resolver');
 const companySignin = require('./company-signin');
 
 const ZITI_BIN_NAME = 'ziti-edge-tunnel';
 const SUDO_OPTS = { name: 'Crossian Zero Trust Client' };
-const NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+// No leading '-': these names end up as argv values (-P, -i, add -i) and a
+// leading dash would be parsed as an option by the tunnel binary.
+const NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/;
 
 // Shared by waitForTunnelUp and the post-disconnect recheck loop so their
 // polling timing can't silently drift apart from each other in a future edit.
@@ -211,31 +214,45 @@ function pidFilePath(name) {
   return safeChildPath(LOGS_DIR, name, '.pid');
 }
 
-// "Company network" identities live in their own directory (see
-// COMPANY_DIR); the identity file inside it is named by the tunnel's `add`
-// command as `<name>.json`.
+// "Company network" identities. The user-owned folder COMPANY_DIR/<name>
+// only holds this app's own settings file. The tunnel itself runs with -I on
+// a ROOT-owned directory (ROOT_STATE_BASE/<name>, mode 0700, created and
+// verified by the elevated start command): the tunnel writes config.json and
+// `<name>.json` there as root with plain fopen(), so a user-writable
+// directory would let the user plant a symlink and make root overwrite any
+// file. Nothing in the app ever reads or writes inside the root directory;
+// status goes over the IPC socket only.
+const ROOT_STATE_BASE = process.platform === 'linux' ? '/var/lib/crossian-zt-client' : '/var/db/crossian-zt-client';
+const ROOT_STATE_GROUP = process.platform === 'linux' ? 'root' : 'wheel';
+
 function companyDirPath(name) {
   return safeChildPath(COMPANY_DIR, name, '');
 }
 
-function companyIdentityPath(name) {
-  return path.join(companyDirPath(name), `${name}.json`);
+function companyRootDir(name) {
+  validateIdentityName(name);
+  return path.join(ROOT_STATE_BASE, name);
 }
 
+function companyIdentityPath(name) {
+  return path.join(companyRootDir(name), `${name}.json`);
+}
+
+// lstat, not stat: a symlink in place of the folder is not a company identity.
 function isCompanyIdentity(name) {
   try {
-    return fs.statSync(companyDirPath(name)).isDirectory();
+    return fs.lstatSync(companyDirPath(name)).isDirectory();
   } catch (e) {
     return false;
   }
 }
 
 // What the tunnel for `name` is started with, and therefore what shows up in
-// its command line: `-I <dir>` for a company identity (needed so the tunnel
-// accepts the `add` command), `-i <file>` for a JWT-enrolled one.
+// its command line: `-I <root dir>` for a company identity (needed so the
+// tunnel accepts the `add` command), `-i <file>` for a JWT-enrolled one.
 function tunnelSource(name) {
   if (isCompanyIdentity(name)) {
-    return { flag: '-I', target: companyDirPath(name) };
+    return { flag: '-I', target: companyRootDir(name) };
   }
   return { flag: '-i', target: identityPath(name) };
 }
@@ -765,23 +782,73 @@ function controllerUrlForTunnel(value) {
   return validateControllerUrl(value).replace(/\/$/, '');
 }
 
+// The settings file is the only thing the app reads or writes in the user
+// folder. Both the folder and the file are refused when they are symlinks, and
+// the file is opened with O_NOFOLLOW.
+function companySettingsPath(name) {
+  const dir = companyDirPath(name);
+  if (!fs.lstatSync(dir).isDirectory()) {
+    throw new Error('The company identity folder is not a directory.');
+  }
+  return path.join(dir, COMPANY_SETTINGS_FILE);
+}
+
 function writeCompanySettings(name, controllerUrl, provider) {
-  const file = path.join(companyDirPath(name), COMPANY_SETTINGS_FILE);
-  fs.writeFileSync(file, JSON.stringify({ controllerUrl, provider }), { mode: 0o600 });
+  const file = companySettingsPath(name);
+  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW, 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify({ controllerUrl, provider }));
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 // Re-validated on every read: the file lives in a user-writable directory.
 function readCompanySettings(name) {
-  const file = path.join(companyDirPath(name), COMPANY_SETTINGS_FILE);
   let raw;
   try {
-    raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const fd = fs.openSync(companySettingsPath(name), fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      raw = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch (e) {
     throw new Error(`The sign-in settings of ${name} are missing. Remove it and sign in again from the Enroll tab.`);
   }
   const controllerUrl = controllerUrlForTunnel(raw && raw.controllerUrl);
   const provider = raw && raw.provider ? validateProviderName(raw.provider) : null;
   return { controllerUrl, provider };
+}
+
+// The host of the provider's sign-in page, as the controller itself reports
+// it (its public external-jwt-signers list). The sign-in URL the tunnel hands
+// back is only opened when it points at exactly this host. Fails closed.
+function fetchSignerHost(controllerUrl, provider) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(`${controllerUrl}/edge/client/v1/external-jwt-signers`, { timeout: 10000 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        body = (body + chunk).slice(0, 256 * 1024);
+      });
+      res.on('end', () => {
+        let host = null;
+        try {
+          host = companySignin.signerHost(JSON.parse(body), provider);
+        } catch (e) {
+          host = null;
+        }
+        if (res.statusCode !== 200 || !host) {
+          reject(new Error('Could not read the sign-in provider from the controller; not opening any sign-in page.'));
+          return;
+        }
+        resolve(host);
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', (e) => reject(new Error(`Could not reach the controller: ${e.message}`)));
+  });
 }
 
 // One sign-in at a time per identity (czt takes a lock for the same reason).
@@ -799,13 +866,20 @@ async function withCompanyLock(name, fn) {
 
 // Opens the sign-in URL from a tunnel reply in the browser. Reuses the
 // ext-jwt-login URL extraction (https only, normalized) and shell.openExternal.
-async function openSignInUrl(stdout) {
+async function openSignInUrl(stdout, expectedHost) {
   if (companySignin.replyError(stdout)) {
     return null;
   }
   const url = extractHttpsAuthUrl(stdout);
   if (!url) {
     return null;
+  }
+  // The URL comes from the tunnel, which got it from the controller: only
+  // open it when it points at the provider host the controller reports.
+  if (!companySignin.urlHostMatches(url, expectedHost)) {
+    const err = new Error(`Refusing to open a sign-in page on an unexpected host (${new URL(url).host}).`);
+    err.fatal = true;
+    throw err;
   }
   await shell.openExternal(url);
   return url;
@@ -848,7 +922,7 @@ async function ensureCompanyTunnel(realBin, name) {
 // times out on every later sign-in until it is restarted (czt's note).
 // ext-jwt-login is given the identifier the tunnel reports, because the
 // tunnel knows the identity by its resolved file path.
-async function companyOpenLoginOnce(realBin, name, provider) {
+async function companyOpenLoginOnce(realBin, name, provider, expectedHost) {
   const identity = companySignin.findIdentity(await fetchTunnelStatus(realBin, name), name);
   if (!identity) {
     return null;
@@ -857,20 +931,23 @@ async function companyOpenLoginOnce(realBin, name, provider) {
     return 'signed-in';
   }
   const r = await tunnelClient(realBin, name, ['ext-jwt-login', '-i', identity.Identifier, ...providerArgs(provider)]);
-  return (await openSignInUrl(r.stdout)) ? 'opened' : null;
+  return (await openSignInUrl(r.stdout, expectedHost)) ? 'opened' : null;
 }
 
 // Right after `add` or a start the tunnel has not read the sign-in providers
 // from the controller yet and answers "invalid provider": ask again for up to
 // 30 seconds.
-async function companyOpenLoginRetry(realBin, name, provider) {
+async function companyOpenLoginRetry(realBin, name, provider, expectedHost) {
   for (let i = 0; i < 15; i++) {
     try {
-      const result = await companyOpenLoginOnce(realBin, name, provider);
+      const result = await companyOpenLoginOnce(realBin, name, provider, expectedHost);
       if (result) {
         return result;
       }
     } catch (e) {
+      if (e.fatal) {
+        throw e;
+      }
       // status not readable yet: ask again
     }
     await sleep(2000);
@@ -893,8 +970,8 @@ async function waitCompanySignedIn(realBin, name, tries) {
   return false;
 }
 
-async function finishCompanySignIn(realBin, name, provider) {
-  if (!(await companyOpenLoginRetry(realBin, name, provider))) {
+async function finishCompanySignIn(realBin, name, provider, expectedHost) {
+  if (!(await companyOpenLoginRetry(realBin, name, provider, expectedHost))) {
     throw new Error('The tunnel gave no sign-in address.');
   }
   if (!(await waitCompanySignedIn(realBin, name, 60))) {
@@ -906,10 +983,10 @@ async function finishCompanySignIn(realBin, name, provider) {
 // creates their identity); one who already has an identity on the controller
 // needs 'none': the controller refuses 'token' for the second, so try it, then
 // fall back (czt does the same).
-async function addCompanyIdentity(realBin, name, controllerUrl, provider) {
+async function addCompanyIdentity(realBin, name, controllerUrl, provider, expectedHost) {
   const first = await tunnelClient(realBin, name, ['add', '-i', name, '-u', controllerUrl, '-m', 'token', ...providerArgs(provider)]);
   const addError = companySignin.replyError(first.stdout) || (first.ok ? null : (first.stderr.trim() || 'add failed'));
-  await openSignInUrl(first.stdout);
+  await openSignInUrl(first.stdout, expectedHost);
   for (let i = 0; i < 90; i++) {
     if (await companyHasIdentity(realBin, name)) {
       return;
@@ -943,14 +1020,21 @@ function enrollCompany(name, controllerUrl, provider) {
     if (fs.existsSync(identityPath(name))) {
       throw new Error(`An identity named ${name} already exists.`);
     }
-    fs.mkdirSync(companyDirPath(name), { recursive: true, mode: 0o700 });
+    const expectedHost = await fetchSignerHost(controllerUrl, provider);
+    try {
+      fs.mkdirSync(companyDirPath(name), { mode: 0o700 });
+    } catch (e) {
+      // an existing real folder is fine (retry); a symlink or file is not
+      if (e.code !== 'EEXIST' || !isCompanyIdentity(name)) {
+        throw e;
+      }
+    }
     writeCompanySettings(name, controllerUrl, provider);
     await ensureCompanyTunnel(realBin, name);
-    const known = fs.existsSync(companyIdentityPath(name)) || (await companyHasIdentity(realBin, name));
-    if (!known) {
-      await addCompanyIdentity(realBin, name, controllerUrl, provider);
+    if (!(await companyHasIdentity(realBin, name))) {
+      await addCompanyIdentity(realBin, name, controllerUrl, provider, expectedHost);
     }
-    await finishCompanySignIn(realBin, name, provider);
+    await finishCompanySignIn(realBin, name, provider, expectedHost);
   });
 }
 
@@ -958,12 +1042,13 @@ function enrollCompany(name, controllerUrl, provider) {
 function reconnectCompany(name) {
   return withCompanyLock(name, async () => {
     const realBin = verifyBinaryIsRootOwned(ZITI_BIN_PATH);
-    const { provider } = readCompanySettings(name);
+    const { controllerUrl, provider } = readCompanySettings(name);
+    const expectedHost = await fetchSignerHost(controllerUrl, provider);
     await waitForCompanySocket(realBin, name);
-    if (!fs.existsSync(companyIdentityPath(name)) && !(await companyHasIdentity(realBin, name))) {
+    if (!(await companyHasIdentity(realBin, name))) {
       throw new Error('This identity was never signed in. Remove it and use Company network on the Enroll tab.');
     }
-    await finishCompanySignIn(realBin, name, provider);
+    await finishCompanySignIn(realBin, name, provider, expectedHost);
   });
 }
 
@@ -975,8 +1060,9 @@ function signInCompany(name) {
       throw new Error('ziti-edge-tunnel binary not found.');
     }
     const realBin = verifyBinaryIsRootOwned(ZITI_BIN_PATH);
-    const { provider } = readCompanySettings(name);
-    if (!(await companyOpenLoginRetry(realBin, name, provider))) {
+    const { controllerUrl, provider } = readCompanySettings(name);
+    const expectedHost = await fetchSignerHost(controllerUrl, provider);
+    if (!(await companyOpenLoginRetry(realBin, name, provider, expectedHost))) {
       throw new Error('The tunnel gave no sign-in address.');
     }
   });
@@ -1206,7 +1292,22 @@ function connectIdentity(name) {
         // any files it creates elsewhere (e.g. under /tmp/.ziti or similar
         // paths outside the already-0700 CONFIG_DIR) on a host that was
         // otherwise deliberately hardened with a stricter umask.
-        const cmd = `umask 022; ${guardLog}${guardPidFile}${openAndVerifyLogFd}${claimAndVerifyPidFd}${shQuote(realBinPath)} run -P ${shQuote(name)} ${src.flag} ${shQuote(src.target)} 1>&4 2>&4 3>&- 4>&- & echo ${pidVar} >&3; exec 3>&-; exec 4>&-`;
+        // A company identity's root-owned state directory is created and
+        // verified here, as root, in the same elevated command that starts
+        // the tunnel (see ROOT_STATE_BASE).
+        const rootDirPrep = src.flag === '-I'
+          ? companySignin.buildRootDirPrep({
+            base: ROOT_STATE_BASE,
+            dir: src.target,
+            owner: 'root',
+            group: ROOT_STATE_GROUP,
+            uid: 0,
+            platform: process.platform,
+            quote: shQuote,
+            dollar
+          })
+          : '';
+        const cmd = `umask 022; ${rootDirPrep}${guardLog}${guardPidFile}${openAndVerifyLogFd}${claimAndVerifyPidFd}${shQuote(realBinPath)} run -P ${shQuote(name)} ${src.flag} ${shQuote(src.target)} 1>&4 2>&4 3>&- 4>&- & echo ${pidVar} >&3; exec 3>&-; exec 4>&-`;
         sudo.exec(cmd, SUDO_OPTS, async (error, stdout, stderr) => {
           // This callback runs after the surrounding try/catch above has
           // already returned, so nothing out here catches a throw from its
@@ -1328,8 +1429,34 @@ function extJwtLogin(name) {
   });
 }
 
-function removeIdentity(name) {
+async function removeIdentity(name) {
   if (isCompanyIdentity(name)) {
+    // Never remove the state of a tunnel that is up.
+    if (await isIdentityAlreadyRunning(name)) {
+      throw new Error(`${name} is connected. Disconnect it before removing it.`);
+    }
+    // The root-owned state directory is removed by an elevated command that
+    // first re-checks it (not a symlink, owned by root, mode 700) and then
+    // removes only that directory.
+    const dollar = process.platform === 'linux' ? '\\$' : '$';
+    const cmd = companySignin.buildRootDirRemove({
+      base: ROOT_STATE_BASE,
+      dir: companyRootDir(name),
+      uid: 0,
+      platform: process.platform,
+      quote: shQuote,
+      dollar
+    });
+    await new Promise((resolve, reject) => {
+      sudo.exec(cmd, SUDO_OPTS, (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(stderr ? stderr.toString() : error.message));
+        } else {
+          resolve();
+        }
+      });
+    });
+    // rmSync on a symlink removes the link itself, never its target.
     fs.rmSync(companyDirPath(name), { recursive: true, force: true });
     const companyLog = logPath(name);
     if (fs.existsSync(companyLog)) {
@@ -1843,7 +1970,7 @@ ipcMain.handle('ext-jwt-login', async (event, name) => {
 ipcMain.handle('remove-identity', async (event, name) => {
   try {
     validateIdentityName(name);
-    removeIdentity(name);
+    await removeIdentity(name);
     await refreshTray();
     return { ok: true };
   } catch (err) {

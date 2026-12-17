@@ -173,7 +173,10 @@ Before you start:
   service `io.openziti.edge-tunnel`, for example
   `sudo launchctl bootout system/io.openziti.edge-tunnel`), `czt`
   (`sudo czt off`), and Ziti Desktop Edge. They all use the same address range
-  (`100.64.0.0/10`), so two tunnels running at once break each other.
+  (`100.64.0.0/10`), so two tunnels running at once break each other. To
+  bring the launchd tunnel back afterwards:
+  `sudo launchctl bootstrap system /Library/LaunchDaemons/io.openziti.edge-tunnel.plist`
+  (and `sudo czt on` for `czt`).
 - Your user must be in the `ziti` group (the app talks to the tunnel's control
   socket as you, not as root).
 
@@ -201,10 +204,20 @@ and the app asks for a new browser sign-in (`ext-jwt-login`), retrying for up to
 controller. A tunnel that is already signed in is never asked to sign in again,
 because v1.22.1 drops the session when it is.
 
-The identity lives in its own folder, `company/<name>/` next to `identities/`
-(`~/Library/Application Support/crossian-zt-client/` on macOS,
-`~/.config/crossian-zt-client/` on Linux). The tunnel writes `<name>.json` there
-itself, because `add` only works on a tunnel started with an identity directory.
+The tunnel needs an identity directory for `add`, and it writes `config.json`
+and `<name>.json` there as root. That directory is therefore root-owned
+(`/var/db/crossian-zt-client/<name>` on macOS, `/var/lib/crossian-zt-client/<name>`
+on Linux, mode 700), created and checked (no symlinks, owned by root) by the same
+elevated command that starts the tunnel; the app never reads or writes inside it
+and only talks to the tunnel over its socket. Only the app's own settings file
+(`crossian-company.conf`: controller URL and provider) lives in your user folder,
+`company/<name>/` next to `identities/`. **Remove** on a company identity asks
+for your password once to delete the root directory, and is refused while the
+identity is connected.
+
+The sign-in page is only opened when it is on the host the controller reports for
+the provider (for `keycloak` the controller's `externalAuthUrl`, currently
+`id.z.selless.pro`); any other host is refused.
 
 ## Known limitations / Security model
 
