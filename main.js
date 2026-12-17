@@ -5,6 +5,7 @@ const os = require('os');
 const { exec, execFile } = require('child_process');
 const net = require('net');
 const https = require('https');
+require('./node-compat');
 const sudo = require('sudo-prompt');
 const dnsResolver = require('./dns-resolver');
 const companySignin = require('./company-signin');
